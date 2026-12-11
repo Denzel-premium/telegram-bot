@@ -211,6 +211,7 @@ def build_main_menu():
 
     inline = telebot.types.InlineKeyboardMarkup(row_width=1)
     inline.add(
+        telebot.types.InlineKeyboardButton("📥 DOWNLOAD VIDEOS", callback_data="quick_download"),
         telebot.types.InlineKeyboardButton(f"💰 Buy Premium ₹{price}", callback_data="generate_qr"),
         telebot.types.InlineKeyboardButton("👁️ Demo", callback_data="show_demo"),
         telebot.types.InlineKeyboardButton("💳 I Have Paid", callback_data="paid_main"),
@@ -283,6 +284,120 @@ def go_home_handler(call):
         pass
 
     bot.send_message(call.message.chat.id, text, reply_markup=inline, parse_mode="Markdown")
+
+# ================= QUICK DOWNLOAD BUTTON =================
+
+@bot.callback_query_handler(func=lambda call: call.data == "quick_download")
+def quick_download_handler(call):
+
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+
+    bot.answer_callback_query(call.id)
+
+    if not is_admin(user_id) and not is_premium(user_id):
+        bot.send_message(
+            chat_id,
+            "❌ Main Premium required!\n\n"
+            "Aap Premium ya Folder Pass purchase kar sakte hain."
+        )
+        return
+
+    folders = get_folders() or []
+
+    if not folders:
+        bot.send_message(chat_id, "❌ Abhi koi folder available nahi hai.")
+        return
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+
+    for folder in folders:
+        unlocked = (
+            is_admin(user_id)
+            or is_premium(user_id)
+            or has_folder_access_db(user_id, folder)
+        )
+
+        if unlocked:
+            kb.add(
+                telebot.types.InlineKeyboardButton(
+                    f"📂 {folder} ✅",
+                    callback_data=f"quick_open_{folder}"
+                )
+            )
+        else:
+            kb.add(
+                telebot.types.InlineKeyboardButton(
+                    f"🔒 {folder} - Buy Pass",
+                    callback_data=f"view_folder_{folder}"
+                )
+            )
+
+    kb.add(
+        telebot.types.InlineKeyboardButton(
+            "🏠 Main Menu",
+            callback_data="go_home"
+        )
+    )
+
+    bot.send_message(
+        chat_id,
+        "📥 SELECT YOUR VIDEO FOLDER:",
+        reply_markup=kb
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("quick_open_"))
+def quick_open_handler(call):
+
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+
+    bot.answer_callback_query(call.id)
+
+    folder = call.data.replace("quick_open_", "").strip()
+
+    if not (
+        is_admin(user_id)
+        or is_premium(user_id)
+        or has_folder_access_db(user_id, folder)
+    ):
+        bot.send_message(chat_id, "🔒 Aapke paas is folder ka access nahi hai.")
+        return
+
+    vids = get_videos(folder) or []
+
+    if not vids:
+        bot.send_message(chat_id, "❌ Is folder mein abhi videos nahi hain.")
+        return
+
+    sent_ids = []
+
+    for v in vids:
+        try:
+            m = bot.send_video(
+                chat_id,
+                v["file_id"],
+                protect_content=True,
+                caption=f"📂 {folder}\n⏳ Auto-delete in 25 minutes!"
+            )
+            sent_ids.append(m.message_id)
+        except Exception as e:
+            print("Video Send Error:", e)
+
+    if sent_ids:
+        set_expiry(
+            user_id,
+            sent_ids,
+            chat_id,
+            time.time() + 1500
+        )
+
+        bot.send_message(
+            chat_id,
+            f"✅ {len(sent_ids)} videos sent successfully!\n"
+            "⏳ 25 minutes timer started."
+        )
 
 
 # ================= BUY PREMIUM =================
@@ -999,7 +1114,16 @@ def approve(call):
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "📥 Videos dekhne ke liye niche **'Download'** button par click karein aur apna folder select karein!"
         )
-        inline.add(telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"))
+        inline.add(
+    telebot.types.InlineKeyboardButton(
+        "📥 DOWNLOAD VIDEOS",
+        callback_data="quick_download"
+    ),
+    telebot.types.InlineKeyboardButton(
+        "🏠 MAIN MENU",
+        callback_data="go_home"
+    )
+)
     else:
         grant_folder_access_db(uid, ptype)
         set_config(f"folder_time_{uid}_{ptype}", str(curr_time))
