@@ -36,7 +36,7 @@ DEFAULT_PLANS_HEADER = "<b>📦 ALL PLANS & BUNDLES</b>\n<b>Apne hisab se plan y
 DEFAULT_VIP_NAME = "Main VIP"
 
 USERS_PAGE_SIZE = 7
-MAX_STATS_SCAN_USERS = 300
+MAX_STATS_SCAN_USERS = 200
 
 _lock = threading.RLock()
 _plans_cache = {"ts": 0.0, "data": None}
@@ -45,6 +45,8 @@ _users_cache = {"ts": 0.0, "data": None}
 _grants_cache = {}          # uid -> (ts, dict)
 _folder_vids_cache = {}     # folder -> (ts, list)
 _stats_cache = {"ts": 0.0, "data": None}
+_stats_bucket_keys = {}     # short_key -> bucket_name
+_stats_computing = False
 
 _PLANS_CACHE_TTL = 45.0
 _FOLDERS_CACHE_TTL = 30.0
@@ -64,6 +66,22 @@ def folder_from_pass_id(pid):
 
 def make_folder_pass_id(folder):
     return f"{FOLDER_PASS_PREFIX}{folder.strip()}"
+
+
+def _bucket_key(bucket):
+    if bucket in {"ALL", "FP"}:
+        return bucket
+    key = f"P{abs(hash(bucket)) % 1000000}"
+    with _lock:
+        _stats_bucket_keys[key] = bucket
+    return key
+
+
+def _resolve_bucket(key):
+    if key in {"ALL", "FP"}:
+        return key
+    with _lock:
+        return _stats_bucket_keys.get(key, key)
 
 
 def invalidate_plans_cache():
@@ -125,6 +143,45 @@ def get_cached_folder_videos(folder, force_reload=False):
     return list(vids)
 
 
+def discover_all_user_ids_from_db():
+    """Kisi bhi DB helper/source se user IDs merge karta hai; kuch delete/modify nahi karta."""
+    found = set()
+
+    try:
+        for u in (get_all_users() or []):
+            if str(u).isdigit():
+                found.add(int(u))
+    except Exception as e:
+        print("discover get_all_users err:", e)
+
+    for u in list(all_user_ids):
+        if str(u).isdigit():
+            found.add(int(u))
+
+    for fn_name in (
+        "get_premium_users",
+        "get_all_premium_users",
+        "get_pending",
+        "get_all_grants_uids",
+        "get_folder_access_uids",
+    ):
+        fn = globals().get(fn_name)
+        if not callable(fn):
+            continue
+        try:
+            for item in (fn() or []):
+                if isinstance(item, dict):
+                    raw_id = item.get("user_id") or item.get("uid") or item.get("id")
+                else:
+                    raw_id = item
+                if raw_id is not None and str(raw_id).isdigit():
+                    found.add(int(raw_id))
+        except Exception:
+            pass
+
+    return sorted(found)
+
+
 def get_cached_users(force_reload=False):
     now = time.time()
     with _lock:
@@ -135,14 +192,10 @@ def get_cached_users(force_reload=False):
         ):
             return list(_users_cache["data"])
     try:
-        db_users = list(get_all_users() or [])
+        merged = discover_all_user_ids_from_db()
     except Exception as e:
-        print("get_all_users error:", e)
-        db_users = list(_users_cache["data"] or [])
-    merged = sorted(
-        {int(u) for u in db_users if str(u).isdigit()}
-        | {int(u) for u in all_user_ids if str(u).isdigit()}
-    )
+        print("discover users error:", e)
+        merged = list(_users_cache["data"] or [])
     with _lock:
         _users_cache["data"] = merged
         _users_cache["ts"] = time.time()
@@ -751,6 +804,7 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
 def auto_fix_old_users_timestamp():
     try:
         seed_existing_videos_and_folders_into_plans()
+        get_cached_users(force_reload=True)
     except Exception as e:
         print("Auto-Fixer Error:", e)
 
@@ -872,6 +926,37 @@ def _format_tenure(granted_at, now=None):
     return f"{days}d {hours}h se liya"
 
 
+def _get_user_grant_date_text(uid, pid=None):
+    grants = load_user_grants(uid)
+    info = None
+    if pid and pid in grants:
+        info = grants[pid]
+    elif grants:
+        info = max(grants.values(), key=lambda x: float((x or {}).get("granted_at") or 0))
+
+    ts = float((info or {}).get("granted_at") or 0)
+    if ts <= 0 and pid == "ONLINE_VIP_PLAN":
+        raw_t = get_config(f"vip_time_{uid}")
+        if raw_t and str(raw_t).replace(".", "", 1).isdigit():
+            ts = float(raw_t)
+
+    if ts <= 0:
+        return "Date N/A"
+    dt = datetime.datetime.fromtimestamp(ts)
+    days = max(0, int((time.time() - ts) // 86400))
+    return f"{dt.strftime('%d %b %Y')} ({days}d)"
+
+
+def _primary_plan_tag(uid):
+    active = get_active_grants(uid)
+    if not active:
+        return "NO_PLAN"
+    for key in active.keys():
+        if not is_folder_pass_id(key):
+            return key
+    return next(iter(active.keys()))
+
+
 def _build_user_detail_card(uid):
     uid = int(uid)
     now = time.time()
@@ -895,12 +980,18 @@ def _build_user_detail_card(uid):
                 if is_folder_pass_id(pid)
                 else (plans.get(pid, {}).get("name") or pid).strip()
             )
+            grant_date = (
+                datetime.datetime.fromtimestamp(granted_at).strftime("%d %b %Y, %I:%M %p")
+                if granted_at > 0
+                else "Date N/A"
+            )
             exp_txt = "LIFETIME" if exp == 0 else format_expiry_text(exp)
             tenure_txt = _format_tenure(granted_at, now)
             lines.append(
                 f"  - <b>{html.escape(pname)}</b> (<code>{html.escape(pid)}</code>)\n"
+                f"    📅 Liya: <b>{html.escape(grant_date)}</b>\n"
                 f"    ⏳ Expiry: <b>{html.escape(exp_txt)}</b>\n"
-                f"    🗓 Kitne din se: <b>{html.escape(tenure_txt)}</b>"
+                f"    🗓 Tenure: <b>{html.escape(tenure_txt)}</b>"
             )
     else:
         lines.append("  - <i>Koi active plan nahi liya hai.</i>")
@@ -919,88 +1010,116 @@ def _build_user_detail_card(uid):
     return "\n".join(lines), kb
 
 
-# ================= USER STATS ENGINE (BOUNDED & CACHED) =================
-def _compute_user_stats_snapshot(force_reload=False):
+# ================= USER STATS ENGINE (BOUNDED + BG + CACHED) =================
+def _compute_user_stats_bg(force_reload=False):
+    global _stats_computing
+    try:
+        now = time.time()
+        users = get_cached_users(force_reload=force_reload)
+        plans = load_plans(force_reload=force_reload)
+        folders = get_cached_folders(force_reload=force_reload)
+
+        plan_users = {pid: [] for pid in plans.keys()}
+        folder_pass_users = []
+        scanned = users[:MAX_STATS_SCAN_USERS]
+
+        for uid in scanned:
+            active = get_active_grants(uid, now)
+            for pid in list(plan_users.keys()):
+                if pid in active:
+                    plan_users[pid].append(uid)
+                elif pid == "ONLINE_VIP_PLAN":
+                    try:
+                        if is_premium(uid):
+                            plan_users[pid].append(uid)
+                    except Exception:
+                        pass
+
+            has_fp = any(is_folder_pass_id(k) for k in active.keys())
+            if not has_fp:
+                for f in folders[:15]:
+                    try:
+                        if has_folder_access_db(uid, f):
+                            has_fp = True
+                            break
+                    except Exception:
+                        pass
+            if has_fp:
+                folder_pass_users.append(uid)
+
+        snap = {
+            "total_users": len(users),
+            "scanned_users": len(scanned),
+            "all_users": users,
+            "plan_users": plan_users,
+            "folder_pass_users": folder_pass_users,
+            "plans": plans,
+            "ready": True,
+        }
+        with _lock:
+            _stats_cache["data"] = snap
+            _stats_cache["ts"] = time.time()
+    except Exception as e:
+        print("STATS_BG_ERR:", repr(e))
+        traceback.print_exc()
+    finally:
+        _stats_computing = False
+
+
+def _get_stats_or_start_bg(force_reload=False):
+    global _stats_computing
     now = time.time()
     with _lock:
-        if (
-            not force_reload
-            and _stats_cache["data"] is not None
-            and (now - _stats_cache["ts"]) < _STATS_CACHE_TTL
-        ):
-            return _stats_cache["data"]
+        data = _stats_cache.get("data")
+        fresh = data is not None and (now - _stats_cache["ts"]) < _STATS_CACHE_TTL
+    if data and not force_reload:
+        if not fresh and not _stats_computing:
+            _stats_computing = True
+            threading.Thread(target=_compute_user_stats_bg, args=(False,), daemon=True).start()
+        return data
 
-    users = get_cached_users(force_reload=force_reload)
-    plans = load_plans(force_reload=force_reload)
-    folders = get_cached_folders(force_reload=force_reload)
+    if not _stats_computing:
+        _stats_computing = True
+        threading.Thread(target=_compute_user_stats_bg, args=(force_reload,), daemon=True).start()
 
-    plan_users = {pid: [] for pid in plans.keys()}
-    folder_pass_users = []
-    scanned = users[:MAX_STATS_SCAN_USERS]
-
-    for uid in scanned:
-        active = get_active_grants(uid, now)
-        for pid in plan_users.keys():
-            if pid in active:
-                plan_users[pid].append(uid)
-            elif pid == "ONLINE_VIP_PLAN":
-                try:
-                    if is_premium(uid):
-                        plan_users[pid].append(uid)
-                except Exception:
-                    pass
-
-        has_fp = any(is_folder_pass_id(k) for k in active.keys())
-        if not has_fp:
-            for f in folders:
-                try:
-                    if has_folder_access_db(uid, f):
-                        has_fp = True
-                        break
-                except Exception:
-                    pass
-        if has_fp:
-            folder_pass_users.append(uid)
-
-    snap = {
+    users = get_cached_users(force_reload=False)
+    plans = load_plans(force_reload=False)
+    return {
         "total_users": len(users),
-        "scanned_users": len(scanned),
+        "scanned_users": 0,
         "all_users": users,
-        "plan_users": plan_users,
-        "folder_pass_users": folder_pass_users,
+        "plan_users": {pid: [] for pid in plans.keys()},
+        "folder_pass_users": [],
         "plans": plans,
+        "ready": False,
     }
-    with _lock:
-        _stats_cache["data"] = snap
-        _stats_cache["ts"] = now
-    return snap
 
 
 def _build_user_stats_home(force_reload=False):
-    snap = _compute_user_stats_snapshot(force_reload=force_reload)
+    snap = _get_stats_or_start_bg(force_reload=force_reload)
     total = snap["total_users"]
-    scanned = snap["scanned_users"]
     plans = snap["plans"]
     plan_users = snap["plan_users"]
     fp_users = snap["folder_pass_users"]
+    ready = snap.get("ready", False)
 
     lines = [
         "<b>📊 USER STATS</b>",
-        f"• Total Users: <b>{total}</b>" + (f" (scanned: {scanned})" if total > scanned else ""),
-        f"• Folder Pass Users: <b>{len(fp_users)}</b>",
-        "",
+        f"• Total Users: <b>{total}</b>",
+        f"• Folder Pass Users: <b>{len(fp_users)}</b>" if ready else "• Folder Pass Users: <i>calculating...</i>",
+        "" if ready else "<i>⏳ Background me plan counts calculate ho rahe hain, REFRESH dabayein.</i>\n",
     ]
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     kb.add(
         telebot.types.InlineKeyboardButton(
             f"👥 ALL USERS ({total})",
-            callback_data="adm_stats_list_ALL_0",
+            callback_data=f"adm_stats_list_{_bucket_key('ALL')}_0",
         )
     )
     kb.add(
         telebot.types.InlineKeyboardButton(
             f"📂 FOLDER PASS USERS ({len(fp_users)})",
-            callback_data="adm_stats_list_FP_0",
+            callback_data=f"adm_stats_list_{_bucket_key('FP')}_0",
         )
     )
 
@@ -1011,7 +1130,7 @@ def _build_user_stats_home(force_reload=False):
         kb.add(
             telebot.types.InlineKeyboardButton(
                 f"📦 {pname[:24]} ({cnt})",
-                callback_data=f"adm_stats_list_{pid}_0",
+                callback_data=f"adm_stats_list_{_bucket_key(pid)}_0",
             )
         )
 
@@ -1023,8 +1142,7 @@ def _build_user_stats_home(force_reload=False):
 
 
 def _build_stats_user_page(bucket, page=0, force_reload=False):
-    snap = _compute_user_stats_snapshot(force_reload=force_reload)
-    now = time.time()
+    snap = _get_stats_or_start_bg(force_reload=force_reload)
 
     if bucket == "ALL":
         title = "👥 ALL USERS"
@@ -1046,6 +1164,7 @@ def _build_stats_user_page(bucket, page=0, force_reload=False):
 
     lines = [
         f"<b>{html.escape(title)}</b> — Page <b>{page + 1}/{total_pages}</b> (Total: <b>{total}</b>)",
+        "<i>Step: User ke button par tap karke full date/plan dekhein.</i>",
         "",
     ]
     kb = telebot.types.InlineKeyboardMarkup(row_width=4)
@@ -1055,29 +1174,33 @@ def _build_stats_user_page(bucket, page=0, force_reload=False):
     else:
         btns = []
         for idx, u in enumerate(chunk, start=start + 1):
-            active = get_active_grants(u, now)
-            tag = ", ".join(active.keys()) if active else "NO PLAN"
-            lines.append(f"{idx}. {get_user_display_label(u)} — <code>{html.escape(tag[:32])}</code>")
-            btns.append(telebot.types.InlineKeyboardButton(f"👤 #{idx}", callback_data=f"adm_ud_{u}"))
+            plan_tag = "FOLDER_PASS" if bucket == "FP" else (bucket if bucket != "ALL" else _primary_plan_tag(u))
+            date_txt = _get_user_grant_date_text(u, None if bucket in {"ALL", "FP"} else bucket)
+            lines.append(
+                f"{idx}. {get_user_display_label(u)}\n"
+                f"    📦 <code>{html.escape(str(plan_tag)[:24])}</code> • 📅 <b>{html.escape(date_txt)}</b>"
+            )
+            btns.append(telebot.types.InlineKeyboardButton(f"#{idx}", callback_data=f"adm_ud_{u}"))
         kb.row(*btns[:4])
         if len(btns) > 4:
             kb.row(*btns[4:7])
 
+    bkey = _bucket_key(bucket)
     nav = []
     if page > 0:
-        nav.append(telebot.types.InlineKeyboardButton("◀️ PREV", callback_data=f"adm_stats_list_{bucket}_{page - 1}"))
+        nav.append(telebot.types.InlineKeyboardButton("◀️ PREV", callback_data=f"adm_stats_list_{bkey}_{page - 1}"))
     nav.append(telebot.types.InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="noop"))
     if page + 1 < total_pages:
-        nav.append(telebot.types.InlineKeyboardButton("NEXT ▶️", callback_data=f"adm_stats_list_{bucket}_{page + 1}"))
+        nav.append(telebot.types.InlineKeyboardButton("NEXT ▶️", callback_data=f"adm_stats_list_{bkey}_{page + 1}"))
     kb.row(*nav)
 
     jump_btns = []
-    for target_p in (3, 4):  # Page 4, Page 5
+    for target_p in (3, 4):
         if target_p < total_pages and target_p != page:
             jump_btns.append(
-                telebot.types.InlineKeyboardButton(f"P{target_p + 1}", callback_data=f"adm_stats_list_{bucket}_{target_p}")
+                telebot.types.InlineKeyboardButton(f"P{target_p + 1}", callback_data=f"adm_stats_list_{bkey}_{target_p}")
             )
-    jump_btns.append(telebot.types.InlineKeyboardButton("🔢 GOTO PAGE", callback_data=f"adm_stats_goto_{bucket}"))
+    jump_btns.append(telebot.types.InlineKeyboardButton("🔢 GOTO PAGE", callback_data=f"adm_stats_goto_{bkey}"))
     kb.row(*jump_btns)
 
     kb.row(
@@ -1851,7 +1974,7 @@ def adm_approve_cb(call):
     payload = call.data.replace("adm_app_", "", 1)
     uid_s, pid = payload.split("_", 1)
     uid = int(uid_s)
-    exp = _approve_user_plan(uid, pid)
+    _approve_user_plan(uid, pid)
     invalidate_user_grants_cache(uid)
     safe_answer_cb(call, f"Approved {uid}")
     kb_rev = telebot.types.InlineKeyboardMarkup().add(telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"))
@@ -1940,7 +2063,8 @@ def adm_stats_list_cb(call):
         safe_answer_cb(call, "Admin only", alert=True)
         return
     raw = call.data.replace("adm_stats_list_", "", 1)
-    bucket, page_s = raw.rsplit("_", 1)
+    bkey, page_s = raw.rsplit("_", 1)
+    bucket = _resolve_bucket(bkey)
     page = int(page_s) if page_s.isdigit() else 0
     safe_answer_cb(call)
     try:
@@ -1960,7 +2084,8 @@ def adm_stats_goto_cb(call):
     if not is_admin(call.from_user.id):
         safe_answer_cb(call, "Admin only", alert=True)
         return
-    bucket = call.data.replace("adm_stats_goto_", "", 1).strip() or "ALL"
+    bkey = call.data.replace("adm_stats_goto_", "", 1).strip() or "ALL"
+    bucket = _resolve_bucket(bkey)
     admin_states[call.from_user.id] = {"mode": "stats_goto_page", "bucket": bucket}
     safe_answer_cb(call)
     bot.send_message(
