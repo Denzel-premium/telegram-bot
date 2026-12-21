@@ -234,9 +234,13 @@ def collect_all_db_videos():
     return vids
 
 
+def _get_default_upi():
+    return str(get_config("upi_id") or get_config("upi") or "").strip()
+
+
 def default_plans():
     base_price = str(get_config("price") or "29")
-    base_upi = str(get_config("upi_id") or "")
+    base_upi = _get_default_upi()
     vip_name = (get_config("vip_plan_name") or DEFAULT_VIP_NAME).strip() or DEFAULT_VIP_NAME
     vip_days_raw = str(get_config("vip_days") or "0").strip()
     vip_days = int(vip_days_raw) if vip_days_raw.isdigit() else 0
@@ -347,28 +351,6 @@ def save_plans(plans):
         _stats_cache["ts"] = 0.0
 
 
-def seed_existing_videos_and_folders_into_plans():
-    try:
-        plans = load_plans(force_reload=True)
-        vip = plans.setdefault("ONLINE_VIP_PLAN", {})
-        changed = False
-
-        db_vids = collect_all_db_videos()
-        existing_vids = list(vip.get("videos") or [])
-        for fid in db_vids:
-            if fid not in existing_vids:
-                existing_vids.append(fid)
-                changed = True
-        if existing_vids != (vip.get("videos") or []):
-            vip["videos"] = existing_vids
-
-        if changed:
-            vip["configured"] = True
-            save_plans(plans)
-    except Exception as e:
-        print("seed_existing_videos_and_folders_into_plans error:", e)
-
-
 def _get_plan_demos_list(plan):
     if not isinstance(plan, dict):
         return []
@@ -385,7 +367,31 @@ def _sync_plan_demo_pointer(plan):
     plan["demo"] = dict(demos[-1]) if demos else {"file_id": None, "type": None, "text": ""}
 
 
+def seed_existing_videos_and_folders_into_plans():
+    """Sirf VIP videos sync karta hai; demos aur trash ko auto-touch nahi karta."""
+    try:
+        plans = load_plans(force_reload=True)
+        changed = False
+
+        vip = plans.setdefault("ONLINE_VIP_PLAN", {})
+        db_vids = collect_all_db_videos()
+        existing_vids = list(vip.get("videos") or [])
+        for fid in db_vids:
+            if fid not in existing_vids:
+                existing_vids.append(fid)
+                changed = True
+        if existing_vids != (vip.get("videos") or []):
+            vip["videos"] = existing_vids
+
+        if changed:
+            vip["configured"] = True
+            save_plans(plans)
+    except Exception as e:
+        print("seed_existing_videos_and_folders_into_plans error:", e)
+
+
 def get_own_plan_demos(plan_id, plans=None):
+    """Sirf explicitly set demos return karta hai; paid videos ko kabhi demo me nahi daalta."""
     if plans is None:
         plans = load_plans()
     plan = (plans or {}).get(plan_id) or {}
@@ -406,11 +412,6 @@ def get_own_plan_demos(plan_id, plans=None):
             sub_demos = get_own_plan_demos(sub_id, plans)
             if sub_demos:
                 return sub_demos
-
-    if not out and plan_id == "ONLINE_VIP_PLAN":
-        fallback_vids = list(plan.get("videos") or []) or collect_all_db_videos()
-        for idx, fid in enumerate(fallback_vids[:4], start=1):
-            out.append({"file_id": fid, "type": "video", "text": f"VIP PREVIEW {idx}"})
 
     return out
 
@@ -1086,13 +1087,12 @@ def _collect_user_access_signals(uid, now, folders):
         if ft and ft not in {"none", "null", "0", "false"}:
             fp_folders.add(_normalize_key(f))
 
-    return active_keys, has_legacy_vip, fp_folders
+    return grants, active_keys, has_legacy_vip, fp_folders
 
 
-def _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans):
+def _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans, grants_map=None):
     norm_keys = {_normalize_key(k) for k in active_keys}
     pid_norm = _normalize_key(pid)
-    pname_norm = _normalize_key((pdata or {}).get("name"))
 
     if pid in active_keys or pid_norm in norm_keys:
         return True
@@ -1105,8 +1105,16 @@ def _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans):
     except Exception:
         pass
 
+    if isinstance(grants_map, dict):
+        for gk, ginfo in grants_map.items():
+            if not isinstance(ginfo, dict):
+                continue
+            g_pid = _normalize_key(ginfo.get("plan_id") or gk)
+            if g_pid == pid_norm:
+                return True
+
     vip_norms = {_normalize_key(x) for x in VIP_ALIAS_KEYS}
-    if pid == "ONLINE_VIP_PLAN" or pid_norm in vip_norms or "vip" in pname_norm:
+    if pid == "ONLINE_VIP_PLAN" or pid_norm in vip_norms:
         if has_legacy_vip or (norm_keys & vip_norms):
             return True
 
@@ -1127,10 +1135,10 @@ def _compute_user_stats_bg(force_reload=False):
         scanned = users[:MAX_STATS_SCAN_USERS]
 
         for uid in scanned:
-            active_keys, has_legacy_vip, fp_folders = _collect_user_access_signals(uid, now, folders)
+            grants_map, active_keys, has_legacy_vip, fp_folders = _collect_user_access_signals(uid, now, folders)
 
             for pid, pdata in plans.items():
-                if _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans):
+                if _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans, grants_map=grants_map):
                     plan_users[pid].append(uid)
 
             if fp_folders:
@@ -1620,7 +1628,7 @@ def plans_menu_cb(call):
 
 def _build_qr_payload(uid, pid, plan=None):
     price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
-    upi_id = ((plan or {}).get("upi_id") or get_config("upi_id") or "example@upi").strip()
+    upi_id = ((plan or {}).get("upi_id") or _get_default_upi() or "example@upi").strip()
     if is_folder_pass_id(pid):
         fname = folder_from_pass_id(pid)
         title = f"FOLDER PASS: {fname.upper()}"
@@ -1659,6 +1667,7 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
                     callback_data=f"vip_next_{pid}_{next_idx}",
                 )
             )
+    # Hamesha demo ke neeche I HAVE PAID
     kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
     return kb
@@ -1670,6 +1679,7 @@ def send_plan_card_with_qr(chat_id, uid, pid, old_message_id=None, old_msg=None)
     if not is_folder_pass_id(pid) and not plan:
         return
     user_pending_folder[uid] = pid
+    set_config(f"pending_type_{uid}", pid)
     demos = [] if is_folder_pass_id(pid) else get_own_plan_demos(pid, plans)
     _, qr_api, caption = _build_qr_payload(uid, pid, plan)
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan=plan)
@@ -1691,12 +1701,17 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if not plan:
         return
     user_pending_folder[uid] = pid
+    set_config(f"pending_type_{uid}", pid)
     demos = get_own_plan_demos(pid, plans)
     if not demos:
+        kb = _build_plan_card_markup(uid, pid, [], next_idx=0, demo_opened=True, plan=plan)
+        bot.send_message(chat_id, "<b>ℹ️ Is plan ka demo set nahi hai. Payment ke liye neeche click karein:</b>", reply_markup=kb, parse_mode="HTML")
         return
 
     prev_demo_ids = user_demo_msg_ids.pop((chat_id, uid), [])
     qr_mid = user_qr_msg_id.get((chat_id, uid, pid)) or old_message_id
+
+    # QR message ko upar rakho; uske purane buttons hatao taaki neeche wale bar me I HAVE PAID dikhe
     if qr_mid:
         try:
             bot.edit_message_reply_markup(chat_id, qr_mid, reply_markup=None)
@@ -1731,7 +1746,12 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
 
     next_idx = (start_idx + batch_size) % total
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=next_idx, demo_opened=True, plan=plan)
-    bar_msg = bot.send_message(chat_id, f"<b>🎬 {(plan.get('name') or pid).upper()} DEMOS ({start_idx + 1}/{total})</b>", reply_markup=kb, parse_mode="HTML")
+    bar_msg = bot.send_message(
+        chat_id,
+        f"<b>🎬 {(plan.get('name') or pid).upper()} DEMOS ({start_idx + 1}/{total})</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
     user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids) + [bar_msg.message_id]
 
 
@@ -1782,7 +1802,9 @@ def buy_plan_cb(call):
 def paid_plan_cb(call):
     safe_answer_cb(call)
     pid = call.data.replace("paid_plan_", "", 1)
-    user_pending_folder[call.from_user.id] = pid
+    uid = call.from_user.id
+    user_pending_folder[uid] = pid
+    set_config(f"pending_type_{uid}", pid)
     bot.send_message(call.message.chat.id, f"<b>📸 {html.escape(pid)} KA PAYMENT SCREENSHOT BHEJEIN.</b>", parse_mode="HTML")
 
 
@@ -2422,7 +2444,7 @@ def handle_media(msg):
         if has_pending_request(uid):
             bot.send_message(msg.chat.id, "<b>⏳ AAPKA PURANA SCREENSHOT ABHI REVIEW ME HAI.</b>", parse_mode="HTML")
             return
-        pid = user_pending_folder.get(uid, "ONLINE_VIP_PLAN")
+        pid = user_pending_folder.get(uid) or get_config(f"pending_type_{uid}") or "ONLINE_VIP_PLAN"
         file_id = msg.photo[-1].file_id
         add_pending(uid, file_id)
         set_config(f"pending_type_{uid}", pid)
