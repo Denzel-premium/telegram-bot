@@ -36,7 +36,17 @@ DEFAULT_PLANS_HEADER = "<b>📦 ALL PLANS & BUNDLES</b>\n<b>Apne hisab se plan y
 DEFAULT_VIP_NAME = "Main VIP"
 
 USERS_PAGE_SIZE = 7
-MAX_STATS_SCAN_USERS = 200
+MAX_STATS_SCAN_USERS = 1000
+
+VIP_ALIAS_KEYS = {
+    "ONLINE_VIP_PLAN",
+    "VIP",
+    "ONLINE_VIP",
+    "MAIN_VIP",
+    "PREMIUM",
+    "VIP_PLAN",
+    "LIFETIME_VIP",
+}
 
 _lock = threading.RLock()
 _plans_cache = {"ts": 0.0, "data": None}
@@ -66,6 +76,10 @@ def folder_from_pass_id(pid):
 
 def make_folder_pass_id(folder):
     return f"{FOLDER_PASS_PREFIX}{folder.strip()}"
+
+
+def _normalize_key(val):
+    return str(val or "").strip().lower().replace("-", "_").replace(" ", "_")
 
 
 def _bucket_key(bucket):
@@ -236,6 +250,7 @@ def default_plans():
             "videos": [],
             "display_video_count": None,
             "demos": [],
+            "deleted_demos": [],
             "upi_id": base_upi,
             "renew_price": "",
             "renew_window_days": 0,
@@ -254,6 +269,7 @@ def default_plans():
             "videos": [],
             "display_video_count": None,
             "demos": [],
+            "deleted_demos": [],
             "upi_id": base_upi,
             "renew_price": "",
             "renew_window_days": 0,
@@ -292,6 +308,7 @@ def load_plans(force_reload=False):
                         "videos": [],
                         "display_video_count": None,
                         "demos": [],
+                        "deleted_demos": [],
                         "upi_id": "",
                         "renew_price": "",
                         "renew_window_days": 0,
@@ -306,6 +323,8 @@ def load_plans(force_reload=False):
                         merged["demo"] = {"file_id": None, "type": None, "text": ""}
                     if not isinstance(merged.get("demos"), list):
                         merged["demos"] = []
+                    if not isinstance(merged.get("deleted_demos"), list):
+                        merged["deleted_demos"] = []
                     if not isinstance(merged.get("videos"), list):
                         merged["videos"] = []
                     if not isinstance(merged.get("folders"), list):
@@ -348,6 +367,22 @@ def seed_existing_videos_and_folders_into_plans():
             save_plans(plans)
     except Exception as e:
         print("seed_existing_videos_and_folders_into_plans error:", e)
+
+
+def _get_plan_demos_list(plan):
+    if not isinstance(plan, dict):
+        return []
+    demos = list(plan.get("demos") or [])
+    if not demos and isinstance(plan.get("demo"), dict):
+        d = plan["demo"]
+        if d.get("file_id") or (d.get("text") or "").strip():
+            demos = [dict(d)]
+    return demos
+
+
+def _sync_plan_demo_pointer(plan):
+    demos = list(plan.get("demos") or [])
+    plan["demo"] = dict(demos[-1]) if demos else {"file_id": None, "type": None, "text": ""}
 
 
 def get_own_plan_demos(plan_id, plans=None):
@@ -478,22 +513,6 @@ def expand_plan_targets(plan_id, plans=None, seen=None):
 
     dedup_videos = list(dict.fromkeys(target_videos))
     return {"plans": target_plans, "folders": target_folders, "videos": dedup_videos}
-
-
-def get_plan_video_count(pid, plan=None, plans=None, expanded=None):
-    if plans is None:
-        plans = load_plans()
-    if plan is None:
-        plan = (plans or {}).get(pid) or {}
-    custom_cnt = plan.get("display_video_count")
-    if custom_cnt is not None and str(custom_cnt).strip() != "":
-        try:
-            return max(0, int(custom_cnt))
-        except Exception:
-            pass
-    if expanded is None:
-        expanded = expand_plan_targets(pid, plans)
-    return len(expanded.get("videos") or [])
 
 
 def get_active_grants(uid, now=None):
@@ -1010,7 +1029,90 @@ def _build_user_detail_card(uid):
     return "\n".join(lines), kb
 
 
-# ================= USER STATS ENGINE (BOUNDED + BG + CACHED) =================
+# ================= USER STATS ENGINE (ALIAS + FOLDER PASS + BG) =================
+def _grant_is_active(info, now):
+    if info is None:
+        return False
+    if isinstance(info, bool):
+        return info
+    if isinstance(info, (int, float)):
+        return float(info) == 0 or float(info) > now
+    if isinstance(info, dict):
+        if info.get("revoked") is True or info.get("active") is False:
+            return False
+        exp = info.get("expires_at")
+        if exp is None or str(exp).strip() == "":
+            return True
+        try:
+            exp_f = float(exp)
+            return exp_f == 0 or exp_f > now
+        except Exception:
+            return True
+    return True
+
+
+def _collect_user_access_signals(uid, now, folders):
+    grants = load_user_grants(uid)
+    active_keys = set()
+    for k, info in (grants or {}).items():
+        if _grant_is_active(info, now):
+            active_keys.add(str(k))
+
+    has_legacy_vip = False
+    try:
+        if is_premium(uid):
+            has_legacy_vip = True
+    except Exception:
+        pass
+    if not has_legacy_vip:
+        vt = str(get_config(f"vip_time_{uid}") or "").strip().lower()
+        if vt and vt not in {"none", "null", "0", "false"}:
+            has_legacy_vip = True
+
+    fp_folders = set()
+    for k in list(active_keys):
+        if is_folder_pass_id(k):
+            fp_folders.add(_normalize_key(folder_from_pass_id(k)))
+        elif _normalize_key(k).startswith("folder_pass_"):
+            fp_folders.add(_normalize_key(k.split("_", 2)[-1]))
+
+    for f in folders:
+        try:
+            if has_folder_access_db(uid, f):
+                fp_folders.add(_normalize_key(f))
+        except Exception:
+            pass
+        ft = str(get_config(f"folder_time_{uid}_{f}") or "").strip().lower()
+        if ft and ft not in {"none", "null", "0", "false"}:
+            fp_folders.add(_normalize_key(f))
+
+    return active_keys, has_legacy_vip, fp_folders
+
+
+def _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans):
+    norm_keys = {_normalize_key(k) for k in active_keys}
+    pid_norm = _normalize_key(pid)
+    pname_norm = _normalize_key((pdata or {}).get("name"))
+
+    if pid in active_keys or pid_norm in norm_keys:
+        return True
+
+    try:
+        expanded = expand_plan_targets(pid, plans)
+        for t in expanded.get("plans") or ():
+            if t in active_keys or _normalize_key(t) in norm_keys:
+                return True
+    except Exception:
+        pass
+
+    vip_norms = {_normalize_key(x) for x in VIP_ALIAS_KEYS}
+    if pid == "ONLINE_VIP_PLAN" or pid_norm in vip_norms or "vip" in pname_norm:
+        if has_legacy_vip or (norm_keys & vip_norms):
+            return True
+
+    return False
+
+
 def _compute_user_stats_bg(force_reload=False):
     global _stats_computing
     try:
@@ -1021,31 +1123,20 @@ def _compute_user_stats_bg(force_reload=False):
 
         plan_users = {pid: [] for pid in plans.keys()}
         folder_pass_users = []
+        folder_breakdown = {}
         scanned = users[:MAX_STATS_SCAN_USERS]
 
         for uid in scanned:
-            active = get_active_grants(uid, now)
-            for pid in list(plan_users.keys()):
-                if pid in active:
-                    plan_users[pid].append(uid)
-                elif pid == "ONLINE_VIP_PLAN":
-                    try:
-                        if is_premium(uid):
-                            plan_users[pid].append(uid)
-                    except Exception:
-                        pass
+            active_keys, has_legacy_vip, fp_folders = _collect_user_access_signals(uid, now, folders)
 
-            has_fp = any(is_folder_pass_id(k) for k in active.keys())
-            if not has_fp:
-                for f in folders[:15]:
-                    try:
-                        if has_folder_access_db(uid, f):
-                            has_fp = True
-                            break
-                    except Exception:
-                        pass
-            if has_fp:
+            for pid, pdata in plans.items():
+                if _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans):
+                    plan_users[pid].append(uid)
+
+            if fp_folders:
                 folder_pass_users.append(uid)
+                for fn in fp_folders:
+                    folder_breakdown.setdefault(fn, []).append(uid)
 
         snap = {
             "total_users": len(users),
@@ -1053,6 +1144,7 @@ def _compute_user_stats_bg(force_reload=False):
             "all_users": users,
             "plan_users": plan_users,
             "folder_pass_users": folder_pass_users,
+            "folder_breakdown": folder_breakdown,
             "plans": plans,
             "ready": True,
         }
@@ -1090,6 +1182,7 @@ def _get_stats_or_start_bg(force_reload=False):
         "all_users": users,
         "plan_users": {pid: [] for pid in plans.keys()},
         "folder_pass_users": [],
+        "folder_breakdown": {},
         "plans": plans,
         "ready": False,
     }
@@ -1122,6 +1215,13 @@ def _build_user_stats_home(force_reload=False):
             callback_data=f"adm_stats_list_{_bucket_key('FP')}_0",
         )
     )
+    for fname, f_uids in sorted((snap.get("folder_breakdown") or {}).items()):
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"📁 {fname[:20]} ({len(f_uids)})",
+                callback_data=f"adm_stats_list_{_bucket_key(f'FP_FLD:{fname}')}_0",
+            )
+        )
 
     for pid, pdata in plans.items():
         pname = str(pdata.get("name") or pid)
@@ -1150,6 +1250,10 @@ def _build_stats_user_page(bucket, page=0, force_reload=False):
     elif bucket == "FP":
         title = "📂 FOLDER PASS USERS"
         uid_list = snap["folder_pass_users"]
+    elif str(bucket).startswith("FP_FLD:"):
+        fname = str(bucket).split(":", 1)[1]
+        title = f"📁 PASS: {fname.upper()}"
+        uid_list = (snap.get("folder_breakdown") or {}).get(fname) or []
     else:
         pname = (snap["plans"].get(bucket) or {}).get("name") or bucket
         title = f"📦 {pname}"
@@ -1174,8 +1278,10 @@ def _build_stats_user_page(bucket, page=0, force_reload=False):
     else:
         btns = []
         for idx, u in enumerate(chunk, start=start + 1):
-            plan_tag = "FOLDER_PASS" if bucket == "FP" else (bucket if bucket != "ALL" else _primary_plan_tag(u))
-            date_txt = _get_user_grant_date_text(u, None if bucket in {"ALL", "FP"} else bucket)
+            plan_tag = "FOLDER_PASS" if bucket in {"FP"} or str(bucket).startswith("FP_FLD:") else (
+                bucket if bucket != "ALL" else _primary_plan_tag(u)
+            )
+            date_txt = _get_user_grant_date_text(u, None if bucket in {"ALL", "FP"} or str(bucket).startswith("FP_FLD:") else bucket)
             lines.append(
                 f"{idx}. {get_user_display_label(u)}\n"
                 f"    📦 <code>{html.escape(str(plan_tag)[:24])}</code> • 📅 <b>{html.escape(date_txt)}</b>"
@@ -1251,6 +1357,57 @@ def _build_admin_panel_menu():
     return text, _build_admin_panel_kb()
 
 
+def _build_plan_demos_manager(pid):
+    plans = load_plans()
+    p = plans.get(pid)
+    if not p:
+        return "<b>❌ PLAN NOT FOUND</b>", telebot.types.InlineKeyboardMarkup().add(
+            telebot.types.InlineKeyboardButton("📦 BACK TO PLANS", callback_data="adm_plans_menu")
+        )
+
+    demos = _get_plan_demos_list(p)
+    trash = list(p.get("deleted_demos") or [])
+    pname = str(p.get("name") or pid)
+
+    lines = [
+        f"<b>🎬 {html.escape(pname)} — DEMOS MANAGER</b>",
+        f"• Active Demos: <b>{len(demos)}</b> | Trash (Restore): <b>{len(trash)}</b>",
+        "",
+    ]
+    if demos:
+        lines.append("<b>Active Demos:</b>")
+        for idx, d in enumerate(demos):
+            dtype = (d.get("type") or "media").upper()
+            cap = (d.get("text") or "").strip() or "No caption"
+            lines.append(f"  {idx + 1}. [{dtype}] <b>{html.escape(cap[:36])}</b>")
+    else:
+        lines.append("<i>Is plan me koi active demo nahi hai.</i>")
+
+    if trash:
+        lines.append("")
+        lines.append("<b>🗑 Deleted (Restore ke liye ready):</b>")
+        for idx, d in enumerate(trash):
+            dtype = (d.get("type") or "media").upper()
+            cap = (d.get("text") or "").strip() or "No caption"
+            lines.append(f"  R{idx + 1}. [{dtype}] <b>{html.escape(cap[:36])}</b>")
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=2)
+    for idx in range(len(demos)):
+        kb.add(
+            telebot.types.InlineKeyboardButton(f"👁️ PREVIEW #{idx + 1}", callback_data=f"adm_p_prevdemo_{pid}_{idx}"),
+            telebot.types.InlineKeyboardButton(f"🗑 DEL #{idx + 1}", callback_data=f"adm_p_deldemoi_{pid}_{idx}"),
+        )
+    for idx in range(len(trash)):
+        kb.add(
+            telebot.types.InlineKeyboardButton(f"♻️ RESTORE #{idx + 1}", callback_data=f"adm_p_restoredemo_{pid}_{idx}"),
+        )
+    kb.row(
+        telebot.types.InlineKeyboardButton("➕ ADD DEMO", callback_data=f"adm_p_adddemo_{pid}"),
+        telebot.types.InlineKeyboardButton("📦 BACK TO PLAN", callback_data=f"adm_p_open_{pid}"),
+    )
+    return "\n".join(lines), kb
+
+
 def _build_plan_detail_panel(pid):
     plans = load_plans()
     p = plans.get(pid)
@@ -1262,12 +1419,13 @@ def _build_plan_detail_panel(pid):
     price = str(p.get("price") or "0")
     days = int(p.get("days") or 0)
     vids_cnt = len(p.get("videos") or [])
-    demos = get_own_plan_demos(pid, plans)
+    demos = _get_plan_demos_list(p)
+    trash_cnt = len(p.get("deleted_demos") or [])
     folders_list = list(p.get("folders") or [])
     text = (
         f"<b>📦 {html.escape(pname)}</b> (<code>{html.escape(pid)}</code>)\n"
         f"• Price: <b>₹{html.escape(price)}</b> | Days: <b>{'LIFETIME' if days <= 0 else days}</b>\n"
-        f"• Videos: <b>{vids_cnt}</b> | Demos: <b>{len(demos)}</b>\n"
+        f"• Videos: <b>{vids_cnt}</b> | Demos: <b>{len(demos)}</b> (Trash: <b>{trash_cnt}</b>)\n"
         f"• Linked Folders: <b>{', '.join(html.escape(f) for f in folders_list) or 'None'}</b>"
     )
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
@@ -1275,9 +1433,9 @@ def _build_plan_detail_panel(pid):
         telebot.types.InlineKeyboardButton("💰 SET PRICE", callback_data=f"adm_p_price_{pid}"),
         telebot.types.InlineKeyboardButton("⏳ SET DAYS", callback_data=f"adm_p_days_{pid}"),
         telebot.types.InlineKeyboardButton("🎬 ADD DEMO", callback_data=f"adm_p_adddemo_{pid}"),
-        telebot.types.InlineKeyboardButton("🗑 DEL LAST DEMO", callback_data=f"adm_p_deldemo_{pid}"),
+        telebot.types.InlineKeyboardButton(f"🗑 MANAGE DEMOS ({len(demos)})", callback_data=f"adm_p_demos_{pid}"),
         telebot.types.InlineKeyboardButton("📥 ADD VIDEO", callback_data=f"adm_p_addvid_{pid}"),
-        telebot.types.InlineKeyboardButton("➖ REM LAST VID", callback_data=f"adm_p_remvid_{pid}"),
+        telebot.types.InlineKeyboardButton("➖ POP LAST VID", callback_data=f"adm_p_remvid_{pid}"),
         telebot.types.InlineKeyboardButton("📂 LINK FOLDER", callback_data=f"adm_p_linkfld_{pid}"),
         telebot.types.InlineKeyboardButton("✏️ RENAME", callback_data=f"adm_p_rename_{pid}"),
     )
@@ -1423,7 +1581,7 @@ def quick_open_cb(call):
     user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
 
 
-# ================= PLANS, DEMO & SEPARATE FOLDER PASSES =================
+# ================= PLANS (SIRF ADDED PLANS, NO FOLDER PASSES) =================
 @bot.callback_query_handler(func=lambda c: c.data == "plans_menu")
 def plans_menu_cb(call):
     safe_answer_cb(call)
@@ -1454,7 +1612,6 @@ def plans_menu_cb(call):
             )
         )
 
-    kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES (SEPARATE)", callback_data="folder_pass_menu"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
     text = get_plans_menu_header() if sorted_plans else "<b>📦 ABHI KOI PLAN SET NAHI HUA HAI.</b>"
@@ -1503,7 +1660,6 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
                 )
             )
     kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
-    kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
     return kb
 
@@ -1611,7 +1767,6 @@ def view_plan_cb(call):
     kb.add(telebot.types.InlineKeyboardButton(f"💳 BUY {(plan.get('name') or pid).upper()} ₹{price}", callback_data=f"buy_plan_{pid}"))
     if demos:
         kb.add(telebot.types.InlineKeyboardButton("👁️ WATCH DEMO", callback_data=f"vip_next_{pid}_0"))
-    kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
     _edit_or_replace_menu(msg.chat.id, msg.message_id, "\n".join(lines), kb, getattr(msg, "content_type", None), msg=msg)
 
@@ -1653,7 +1808,6 @@ def folder_pass_menu(call):
         else:
             kb.add(telebot.types.InlineKeyboardButton(f"🔒 {f.upper()} ({vid_count} VID) • BUY ₹{price}", callback_data=f"buy_folder_{f}"))
 
-    kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
     _edit_or_replace_menu(msg.chat.id, msg.message_id, "<b>📁 FOLDER PASSES (LOCKED UNTIL PAID)</b>", kb, getattr(msg, "content_type", None), msg=msg)
 
@@ -1764,6 +1918,96 @@ def adm_plan_create_cb(call):
     bot.send_message(call.message.chat.id, "<b>➕ Naya plan bhejein:</b> <code>ID|Name|Price|Days</code>", parse_mode="HTML")
 
 
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_p_demos_"))
+def adm_plan_demos_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    safe_answer_cb(call)
+    pid = call.data.replace("adm_p_demos_", "", 1)
+    text, kb = _build_plan_demos_manager(pid)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_p_prevdemo_"))
+def adm_plan_prevdemo_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    rest = call.data.replace("adm_p_prevdemo_", "", 1)
+    pid, idx_s = rest.rsplit("_", 1)
+    idx = int(idx_s) if idx_s.isdigit() else 0
+    plans = load_plans()
+    demos = _get_plan_demos_list(plans.get(pid) or {})
+    if idx >= len(demos):
+        safe_answer_cb(call, "Demo not found", alert=True)
+        return
+    d = demos[idx]
+    safe_answer_cb(call)
+    cap = f"<b>PREVIEW #{idx + 1}:</b> {html.escape((d.get('text') or 'No caption'))}"
+    try:
+        if d.get("type") == "video" and d.get("file_id"):
+            bot.send_video(call.message.chat.id, d["file_id"], caption=cap, parse_mode="HTML")
+        elif d.get("type") == "photo" and d.get("file_id"):
+            bot.send_photo(call.message.chat.id, d["file_id"], caption=cap, parse_mode="HTML")
+        else:
+            bot.send_message(call.message.chat.id, cap, parse_mode="HTML")
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"Preview error: {html.escape(str(e))}", parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_p_deldemoi_"))
+def adm_plan_deldemoi_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    rest = call.data.replace("adm_p_deldemoi_", "", 1)
+    pid, idx_s = rest.rsplit("_", 1)
+    idx = int(idx_s) if idx_s.isdigit() else -1
+    plans = load_plans()
+    p = plans.get(pid)
+    demos = _get_plan_demos_list(p or {})
+    if not p or idx < 0 or idx >= len(demos):
+        safe_answer_cb(call, "Demo not found", alert=True)
+        return
+    removed = demos.pop(idx)
+    trash = list(p.get("deleted_demos") or [])
+    trash.append(removed)
+    p["demos"] = demos
+    p["deleted_demos"] = trash
+    _sync_plan_demo_pointer(p)
+    save_plans(plans)
+    safe_answer_cb(call, f"Demo #{idx + 1} trash me gaya", alert=True)
+    text, kb = _build_plan_demos_manager(pid)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_p_restoredemo_"))
+def adm_plan_restoredemo_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    rest = call.data.replace("adm_p_restoredemo_", "", 1)
+    pid, idx_s = rest.rsplit("_", 1)
+    idx = int(idx_s) if idx_s.isdigit() else -1
+    plans = load_plans()
+    p = plans.get(pid)
+    trash = list((p or {}).get("deleted_demos") or [])
+    if not p or idx < 0 or idx >= len(trash):
+        safe_answer_cb(call, "Trash item not found", alert=True)
+        return
+    restored = trash.pop(idx)
+    demos = _get_plan_demos_list(p)
+    demos.append(restored)
+    p["demos"] = demos
+    p["deleted_demos"] = trash
+    _sync_plan_demo_pointer(p)
+    save_plans(plans)
+    safe_answer_cb(call, "Demo restore ho gaya!", alert=True)
+    text, kb = _build_plan_demos_manager(pid)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_p_"))
 def adm_plan_action_cb(call):
     if not is_admin(call.from_user.id):
@@ -1786,16 +2030,7 @@ def adm_plan_action_cb(call):
             safe_answer_cb(call)
             bot.send_message(call.message.chat.id, prompt, parse_mode="HTML")
             return
-    if data.startswith("adm_p_deldemo_"):
-        pid = data.replace("adm_p_deldemo_", "", 1)
-        p = plans.get(pid)
-        if p and p.get("demos"):
-            p["demos"].pop()
-            save_plans(plans)
-            safe_answer_cb(call, "Last demo deleted", alert=True)
-        text, kb = _build_plan_detail_panel(pid)
-        _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
-    elif data.startswith("adm_p_remvid_"):
+    if data.startswith("adm_p_remvid_"):
         pid = data.replace("adm_p_remvid_", "", 1)
         p = plans.get(pid)
         if p and p.get("videos"):
@@ -2156,13 +2391,13 @@ def handle_media(msg):
             return
         if mode == "set_plan_demo" and pid:
             plans = load_plans()
-            p = plans.setdefault(pid, {"videos": [], "demos": [], "folders": []})
+            p = plans.setdefault(pid, {"videos": [], "demos": [], "deleted_demos": [], "folders": []})
             mtype = "video" if msg.content_type == "video" else "photo"
             fid = msg.video.file_id if mtype == "video" else msg.photo[-1].file_id
             demos = list(p.get("demos") or [])
             demos.append({"file_id": fid, "type": mtype, "text": (msg.caption or "").strip()})
             p["demos"] = demos
-            p["demo"] = demos[-1]
+            _sync_plan_demo_pointer(p)
             save_plans(plans)
             admin_states[uid] = None
             bot.reply_to(msg, f"<b>✅ DEMO ADDED TO {html.escape(pid)}</b>", parse_mode="HTML")
@@ -2234,7 +2469,7 @@ def admin_state_text_handler(msg):
             return
         pid, name, price, days = parts[0], parts[1], parts[2], int(parts[3])
         plans = load_plans()
-        plans[pid] = {"name": name, "price": price, "days": days, "folders": [], "videos": [], "demos": [], "configured": True, "enabled": True}
+        plans[pid] = {"name": name, "price": price, "days": days, "folders": [], "videos": [], "demos": [], "deleted_demos": [], "configured": True, "enabled": True}
         save_plans(plans)
         admin_states[admin_id] = None
         text, kb = _build_plan_detail_panel(pid)
