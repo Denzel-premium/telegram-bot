@@ -1071,7 +1071,12 @@ def revoke_plan_access(uid, plan_id="ALL"):
         revoke_folder_access_db(uid, resolved)
         set_config(f"folder_time_{uid}_{resolved}", "None")
         set_config(_folder_fwd_key(uid, resolved), "0")
-        for k in (make_folder_pass_id(resolved), _folder_fwd_grant_key(resolved), plan_id):
+        for k in (
+            make_folder_pass_id(resolved),
+            _folder_fwd_grant_key(resolved),
+            f"{FOLDER_PASS_PREFIX}{_normalize_key(resolved)}",
+            plan_id,
+        ):
             if k in grants:
                 grants[k]["expires_at"] = now
                 grants[k]["expired_at"] = now
@@ -1107,6 +1112,45 @@ def _build_admin_payment_kb(uid, pid):
         telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"),
     )
     return kb
+
+
+def _mark_admin_payment_msg_status(call, status_text, uid, pid, is_final=False):
+    msg = call.message
+    if not msg:
+        return
+    base_caption = (msg.caption or "").strip()
+    stamp = datetime.datetime.now().strftime("%d %b, %I:%M %p")
+    status_line = f"<b>{html.escape(status_text)}</b> • <i>{html.escape(stamp)}</i>"
+    new_caption = f"{base_caption}\n\n{status_line}" if base_caption else status_line
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=2)
+    if is_final:
+        kb.add(
+            telebot.types.InlineKeyboardButton("🔍 USER DETAIL", callback_data=f"adm_ud_{uid}"),
+            telebot.types.InlineKeyboardButton("🚫 REVOKE ALL", callback_data=f"adm_rev_{uid}_ALL"),
+        )
+    else:
+        kb.add(
+            telebot.types.InlineKeyboardButton("🔍 USER DETAIL", callback_data=f"adm_ud_{uid}"),
+            telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"),
+        )
+    try:
+        bot.edit_message_caption(
+            caption=new_caption,
+            chat_id=msg.chat.id,
+            message_id=msg.message_id,
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except Exception:
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=msg.chat.id,
+                message_id=msg.message_id,
+                reply_markup=kb,
+            )
+        except Exception:
+            pass
 
 
 def notify_admin_payment_request(uid, pid, file_id):
@@ -3296,26 +3340,43 @@ def adm_panel_sync_cb(call):
 def adm_approve_cb(call):
     if not is_admin(call.from_user.id):
         return
+    cap = (call.message.caption or "") if call.message else ""
+    if "APPROVED" in cap or "REJECTED" in cap:
+        safe_answer_cb(call, "Already processed", alert=True)
+        return
     uid_s, pid = call.data.replace("adm_app_", "", 1).split("_", 1)
     if not uid_s.isdigit():
         safe_answer_cb(call, "Invalid user ID", alert=True)
         return
     uid = int(uid_s)
-    _approve_user_plan(uid, pid)
-    safe_answer_cb(call, f"Approved {uid}")
+    exp = _approve_user_plan(uid, pid)
+    _mark_admin_payment_msg_status(
+        call,
+        f"✅ APPROVED ({pid}) • {format_expiry_text(exp)}",
+        uid,
+        pid,
+        is_final=True,
+    )
+    safe_answer_cb(call, f"Approved {uid}", alert=False)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rej_"))
 def adm_reject_cb(call):
     if not is_admin(call.from_user.id):
         return
+    cap = (call.message.caption or "") if call.message else ""
+    if "APPROVED" in cap or "REJECTED" in cap:
+        safe_answer_cb(call, "Already processed", alert=True)
+        return
     payload = call.data.replace("adm_rej_", "", 1)
-    uid_s, _ = payload.split("_", 1) if "_" in payload else (payload, "")
+    uid_s, pid = payload.split("_", 1) if "_" in payload else (payload, "ONLINE_VIP_PLAN")
     if not uid_s.isdigit():
         safe_answer_cb(call, "Invalid user ID", alert=True)
         return
-    _reject_user_request(int(uid_s))
-    safe_answer_cb(call, f"Rejected {uid_s}")
+    uid = int(uid_s)
+    _reject_user_request(uid)
+    _mark_admin_payment_msg_status(call, f"❌ REJECTED ({pid})", uid, pid, is_final=True)
+    safe_answer_cb(call, f"Rejected {uid}", alert=False)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rev_"))
@@ -3331,8 +3392,19 @@ def adm_revoke_cb(call):
     invalidate_user_grants_cache(uid)
     _invalidate_stats_and_recompute(force_reload=True)
     safe_answer_cb(call, f"Revoked {pid} for {uid}", alert=True)
-    text, kb = _build_user_detail_card(uid)
-    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+    if getattr(call.message, "photo", None):
+        _mark_admin_payment_msg_status(call, f"🚫 REVOKED ({pid})", uid, pid, is_final=(pid == "ALL"))
+    else:
+        text, kb = _build_user_detail_card(uid)
+        _edit_or_replace_menu(
+            call.message.chat.id,
+            call.message.message_id,
+            text,
+            kb,
+            getattr(call.message, "content_type", None),
+            msg=call.message,
+        )
 
 
 @bot.callback_query_handler(func=lambda c: c.data in {"adm_plan_stats_btn", "adm_stats_rf"})
