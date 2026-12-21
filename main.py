@@ -71,6 +71,7 @@ _stats_cache = {"ts": 0.0, "data": None}
 _stats_bucket_keys = {}
 _plan_user_keys = {}
 _folder_keys = {}
+_revoke_keys = {}
 _stats_computing = False
 
 active_broadcasts = {}
@@ -129,7 +130,8 @@ def _short_key(registry, value):
     val = str(value)
     if val in {"ALL", "VIP", "FP", "BUYERS", "NON_BUYERS", "EXPIRING"}:
         return val
-    key = f"K{abs(hash(val)) % 10000000}"
+    h = abs(hash(val)) % 100000000
+    key = f"K{h}"
     with _lock:
         registry[key] = val
     return key
@@ -171,7 +173,11 @@ def _invalidate_stats_and_recompute(force_reload=True):
         _stats_cache["ts"] = 0.0
         _users_cache["ts"] = 0.0
         _folders_cache["ts"] = 0.0
-    _compute_user_stats_bg(force_reload=force_reload)
+    threading.Thread(
+        target=_compute_user_stats_bg,
+        kwargs={"force_reload": force_reload},
+        daemon=True,
+    ).start()
 
 
 def _load_custom_folders():
@@ -802,38 +808,6 @@ def _is_grant_record_valid(info, now):
     return True
 
 
-def expand_plan_targets(plan_id, plans=None, seen=None):
-    if plans is None:
-        plans = load_plans()
-    if seen is None:
-        seen = set()
-    if plan_id in seen:
-        return {"plans": set(), "folders": set(), "videos": []}
-    seen.add(plan_id)
-
-    plan = plans.get(plan_id, {})
-    target_plans = {plan_id}
-    target_folders = set(plan.get("folders") or [])
-    target_videos = list(plan.get("videos") or [])
-
-    if is_premium_plan_id(plan_id) or plan.get("is_bundle"):
-        if plan.get("includes_all_videos", True):
-            target_videos.extend(collect_all_db_videos())
-        for sub_id in (plan.get("included_plans") or []):
-            if sub_id == "ONLINE_VIP_PLAN" and not plan.get("allow_vip_inside"):
-                continue
-            sub = expand_plan_targets(sub_id, plans, seen)
-            target_plans.update(sub["plans"])
-            target_folders.update(sub["folders"])
-            target_videos.extend(sub["videos"])
-
-    return {
-        "plans": target_plans,
-        "folders": target_folders,
-        "videos": list(dict.fromkeys(target_videos)),
-    }
-
-
 def _is_explicitly_revoked_grant(grants, pid):
     info = (grants or {}).get(pid)
     return isinstance(info, dict) and (info.get("revoked") is True or info.get("active") is False)
@@ -850,7 +824,6 @@ def get_active_grants(uid, now=None):
         if _is_grant_record_valid(info, now)
     }
 
-    # Fallback: purane VIP / DB flags jo user_grants me nahi hain (agar revoke nahi hue)
     vip_revoked = any(
         _is_explicitly_revoked_grant(grants, k)
         for k in ("ONLINE_VIP_PLAN", PREMIUM_PLAN_ID, "PREMIUM_PLAN")
@@ -870,7 +843,6 @@ def get_active_grants(uid, now=None):
                 gt = now
             active["ONLINE_VIP_PLAN"] = {"granted_at": gt, "expires_at": 0, "active": True}
 
-    # Fallback: purane folder pass DB/config flags (agar revoke nahi hue)
     for f in get_cached_folders():
         fpid = make_folder_pass_id(f)
         if fpid in active or _is_explicitly_revoked_grant(grants, fpid):
@@ -1192,13 +1164,18 @@ def _primary_admin_id():
     return str(ADMIN_ID).split(",")[0].strip()
 
 
+def _rev_cb(uid, pid):
+    rkey = _short_key(_revoke_keys, f"{int(uid)}|{pid}")
+    return f"adm_rev_{rkey}"
+
+
 def _build_admin_payment_kb(uid, pid):
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
         telebot.types.InlineKeyboardButton("✅ APPROVE", callback_data=f"adm_app_{uid}_{pid}"),
         telebot.types.InlineKeyboardButton("❌ REJECT", callback_data=f"adm_rej_{uid}_{pid}"),
         telebot.types.InlineKeyboardButton("🔍 USER DETAIL", callback_data=f"adm_ud_{uid}"),
-        telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"),
+        telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=_rev_cb(uid, pid)),
     )
     return kb
 
@@ -1212,10 +1189,7 @@ def _set_admin_request_status(call, status_line, uid=None, pid=None):
     if marker in base_caption:
         base_caption = base_caption.split(marker, 1)[0].strip()
     new_caption = f"{base_caption}{marker} {status_line}"
-
-    # Admin ke buttons waise hi rakhein taaki aap khud revoke/approve/detail kar sakein
     kb = _build_admin_payment_kb(uid, pid) if (uid is not None and pid) else msg.reply_markup
-
     try:
         bot.edit_message_caption(
             caption=new_caption,
@@ -1559,7 +1533,7 @@ def _build_user_detail_card(uid):
                 f"    ⏳ Expiry: <b>{html.escape(exp_txt)}</b>\n"
                 f"    🗓 Tenure: <b>{html.escape(_format_tenure(granted_at, now))}</b>"
             )
-            kb.add(telebot.types.InlineKeyboardButton(f"🚫 REVOKE {pname[:14]}", callback_data=f"adm_rev_{uid}_{pid}"))
+            kb.add(telebot.types.InlineKeyboardButton(f"🚫 REVOKE {pname[:14]}", callback_data=_rev_cb(uid, pid)))
     else:
         lines.append("  - <i>Koi active plan nahi liya hai.</i>")
 
@@ -1570,7 +1544,7 @@ def _build_user_detail_card(uid):
 
     kb.add(
         telebot.types.InlineKeyboardButton("🔍 FIND ANOTHER", callback_data="adm_fu_home"),
-        telebot.types.InlineKeyboardButton("🚫 REVOKE ALL", callback_data=f"adm_rev_{uid}_ALL"),
+        telebot.types.InlineKeyboardButton("🚫 REVOKE ALL", callback_data=_rev_cb(uid, "ALL")),
     )
     kb.add(telebot.types.InlineKeyboardButton("📊 USER STATS", callback_data="adm_plan_stats_btn"))
     return "\n".join(lines), kb
@@ -1623,6 +1597,10 @@ def _collect_user_access_signals(uid, now, folders):
 
 def _compute_user_stats_bg(force_reload=False):
     global _stats_computing
+    with _lock:
+        if _stats_computing and not force_reload:
+            return
+        _stats_computing = True
     try:
         now = time.time()
         users = get_cached_users(force_reload=force_reload)
@@ -1639,7 +1617,12 @@ def _compute_user_stats_bg(force_reload=False):
         total_active_plans = 0
 
         for uid in scanned:
-            is_vip_29, fp_folders, expiring_soon, plan_members = _collect_user_access_signals(uid, now, folders)
+            try:
+                is_vip_29, fp_folders, expiring_soon, plan_members = _collect_user_access_signals(uid, now, folders)
+            except Exception as e:
+                print(f"STATS_USER_ERR {uid}:", e)
+                continue
+
             has_any = is_vip_29 or bool(fp_folders) or bool(plan_members)
             if is_vip_29:
                 vip_users.add(uid)
@@ -1694,30 +1677,26 @@ def _compute_user_stats_bg(force_reload=False):
         print("STATS_BG_ERR:", repr(e))
         traceback.print_exc()
     finally:
-        _stats_computing = False
+        with _lock:
+            _stats_computing = False
 
 
 def _get_stats_or_start_bg(force_reload=False):
-    global _stats_computing
     now = time.time()
     with _lock:
         data = _stats_cache.get("data")
         fresh = data is not None and (now - _stats_cache["ts"]) < _STATS_CACHE_TTL
-    if force_reload:
+        computing = _stats_computing
+
+    if data is None:
         _compute_user_stats_bg(force_reload=True)
         with _lock:
             data = _stats_cache.get("data")
-        if data:
-            return data
-    if data:
-        if not fresh and not _stats_computing:
-            _stats_computing = True
-            threading.Thread(target=_compute_user_stats_bg, args=(False,), daemon=True).start()
-        return data
+    elif force_reload and not computing:
+        threading.Thread(target=_compute_user_stats_bg, kwargs={"force_reload": True}, daemon=True).start()
+    elif not fresh and not computing:
+        threading.Thread(target=_compute_user_stats_bg, kwargs={"force_reload": False}, daemon=True).start()
 
-    _compute_user_stats_bg(force_reload=True)
-    with _lock:
-        data = _stats_cache.get("data")
     if data:
         return data
 
@@ -1831,7 +1810,7 @@ def _build_stats_user_page(bucket, page=0, force_reload=False):
             lines.append(f"{idx}. {get_user_display_label(u)}\n   📦 <b>{html.escape(plans_txt)}</b>{html.escape(date_txt)}")
             kb.add(
                 telebot.types.InlineKeyboardButton(f"🔍 #{idx}", callback_data=f"adm_ud_{u}"),
-                telebot.types.InlineKeyboardButton(f"🚫 REV #{idx}", callback_data=f"adm_rev_{u}_ALL"),
+                telebot.types.InlineKeyboardButton(f"🚫 REV #{idx}", callback_data=_rev_cb(u, "ALL")),
             )
 
     bkey = _short_key(_stats_bucket_keys, bucket)
@@ -1938,7 +1917,7 @@ def _build_plan_users_page(pid, page=0, force_reload=False):
         )
         kb.add(
             telebot.types.InlineKeyboardButton(f"🔍 DETAIL #{idx}", callback_data=f"adm_ud_{u}"),
-            telebot.types.InlineKeyboardButton(f"🚫 REVOKE #{idx}", callback_data=f"adm_rev_{u}_{pid}"),
+            telebot.types.InlineKeyboardButton(f"🚫 REVOKE #{idx}", callback_data=_rev_cb(u, pid)),
         )
     if not chunk:
         lines.append("<i>Is plan me koi active user nahi hai.</i>")
@@ -2988,8 +2967,13 @@ def adm_pu_home_cb(call):
     if not is_admin(call.from_user.id):
         return
     safe_answer_cb(call)
-    text, kb = _build_plan_users_home(force_reload=False)
-    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+    try:
+        text, kb = _build_plan_users_home(force_reload=False)
+        _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+    except Exception as e:
+        print("adm_pu_home_cb err:", e)
+        traceback.print_exc()
+        bot.send_message(call.message.chat.id, f"<b>❌ Plan Users open error:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "adm_pu_sync")
@@ -3373,7 +3357,13 @@ def adm_reject_cb(call):
 def adm_revoke_cb(call):
     if not is_admin(call.from_user.id):
         return
-    uid_s, pid = call.data.replace("adm_rev_", "", 1).split("_", 1)
+    payload = call.data.replace("adm_rev_", "", 1)
+    if "|" in payload:
+        uid_s, pid = payload.split("|", 1)
+    elif payload in _revoke_keys:
+        uid_s, pid = _revoke_keys[payload].split("|", 1)
+    else:
+        uid_s, pid = payload.split("_", 1)
     if not uid_s.isdigit():
         safe_answer_cb(call, "Invalid user ID", alert=True)
         return
@@ -3406,9 +3396,14 @@ def adm_stats_home_cb(call):
     if not is_admin(call.from_user.id):
         return
     force = call.data == "adm_stats_rf"
-    safe_answer_cb(call, "Refreshed" if force else None)
-    text, kb = _build_user_stats_home(force_reload=force)
-    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+    safe_answer_cb(call, "Refreshing..." if force else None)
+    try:
+        text, kb = _build_user_stats_home(force_reload=force)
+        _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+    except Exception as e:
+        print("adm_stats_home_cb err:", e)
+        traceback.print_exc()
+        bot.send_message(call.message.chat.id, f"<b>❌ Stats open error:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_st_list_"))
