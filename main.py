@@ -226,7 +226,6 @@ def get_folder_pass_price(folder, default="49"):
         f"folder_price_{folder}",
         f"folder_price_{resolved.lower()}",
         f"folder_price_{_normalize_key(resolved)}",
-        "folder_price_golder",
     ]
     for key in candidates:
         val = str(get_config(key) or "").strip()
@@ -449,7 +448,7 @@ def _default_premium_plan_dict(base_upi=""):
         "included_plans": [],
         "folders": all_folders,
         "videos": all_videos,
-        "includes_all_passes": True,
+        "includes_all_passes": False,
         "includes_all_videos": True,
         "includes_forward": True,
         "allow_vip_inside": False,
@@ -534,7 +533,7 @@ def load_plans(force_reload=False):
                     if is_premium_plan_id(pid):
                         merged["name"] = (merged.get("name") or DEFAULT_PREMIUM_NAME).strip() or DEFAULT_PREMIUM_NAME
                         merged["price"] = str(merged.get("price") or DEFAULT_PREMIUM_PRICE).strip() or DEFAULT_PREMIUM_PRICE
-                        merged.setdefault("includes_all_passes", True)
+                        merged.setdefault("includes_all_passes", False)
                         merged.setdefault("includes_all_videos", True)
                         merged.setdefault("includes_forward", True)
                         merged.setdefault("allow_vip_inside", False)
@@ -642,8 +641,6 @@ def get_sorted_configured_plans(plans):
 def _premium_summary_text(plan):
     plan = plan or {}
     folders = list(plan.get("folders") or [])
-    if plan.get("includes_all_passes", True):
-        folders = list(dict.fromkeys(folders + get_cached_folders()))
     vids = list(plan.get("videos") or [])
     if plan.get("includes_all_videos", True):
         vids = list(dict.fromkeys(vids + collect_all_db_videos()))
@@ -742,8 +739,6 @@ def expand_plan_targets(plan_id, plans=None, seen=None):
     target_videos = list(plan.get("videos") or [])
 
     if is_premium_plan_id(plan_id) or plan.get("is_bundle"):
-        if plan.get("includes_all_passes", True):
-            target_folders.update(get_cached_folders())
         if plan.get("includes_all_videos", True):
             target_videos.extend(collect_all_db_videos())
         for sub_id in (plan.get("included_plans") or []):
@@ -797,10 +792,6 @@ def can_user_forward_folder(uid, folder, now=None):
     for k in active:
         if _normalize_key(k) == grant_key:
             return True
-    plans = load_plans()
-    for gid in active:
-        if is_premium_plan_id(gid) and (plans.get(gid) or {}).get("includes_forward", True):
-            return True
     return False
 
 
@@ -808,10 +799,7 @@ def has_any_forward_pass(uid, now=None):
     if is_admin(uid):
         return True
     active = get_active_grants(uid, now)
-    for k in active:
-        if is_folder_fwd_pass_id(k) or is_premium_plan_id(k):
-            return True
-    return False
+    return any(is_folder_fwd_pass_id(k) for k in active)
 
 
 def is_plan_active(uid, plan_id, now=None):
@@ -854,11 +842,19 @@ def has_any_folder_access(uid, folder, now=None):
     if any(k in active for k in pass_keys):
         return True
 
+    try:
+        if has_folder_access_db(uid, resolved):
+            ft = str(get_config(f"folder_time_{uid}_{resolved}") or "").strip().lower()
+            if ft not in {"", "none", "null", "0", "false"}:
+                return True
+    except Exception:
+        pass
+
     plans = load_plans()
     for gid in active:
         if is_premium_plan_id(gid):
             p = plans.get(gid) or {}
-            if p.get("includes_all_passes", True) or resolved in (p.get("folders") or []):
+            if resolved in (p.get("folders") or []) or folder in (p.get("folders") or []):
                 return True
 
     return False
@@ -1164,9 +1160,32 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
         bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
 
-# ================= SAFE ONE-TIME STARTUP CLEANUP & EXPIRY WORKER =================
+# ================= SAFE STARTUP SYNC & EXPIRY WORKER =================
+def sync_existing_folder_passes_for_user(uid):
+    uid = int(uid)
+    now = time.time()
+    grants = load_user_grants(uid, force_reload=True)
+    changed = False
+    for f in get_cached_folders():
+        ft = str(get_config(f"folder_time_{uid}_{f}") or "").strip().lower()
+        try:
+            has_ft = float(ft) > 0
+        except Exception:
+            has_ft = False
+        try:
+            in_db = bool(has_folder_access_db(uid, f))
+        except Exception:
+            in_db = False
+        pid = make_folder_pass_id(f)
+        if (has_ft or in_db) and pid not in grants:
+            grants[pid] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0}
+            changed = True
+    if changed:
+        save_user_grants(uid, grants)
+
+
 def run_safe_folder_pass_cleanup_once():
-    marker = "safe_folder_pass_cleanup_v2_done"
+    marker = "safe_folder_pass_cleanup_v3_done"
     if str(get_config(marker) or "") == "1":
         return
     now = time.time()
@@ -1174,6 +1193,7 @@ def run_safe_folder_pass_cleanup_once():
     folders = get_cached_folders(force_reload=True)
     cleaned = 0
     for uid in users[:MAX_STATS_SCAN_USERS]:
+        sync_existing_folder_passes_for_user(uid)
         grants = load_user_grants(uid, force_reload=True)
         if not isinstance(grants, dict):
             grants = {}
@@ -1201,30 +1221,11 @@ def run_safe_folder_pass_cleanup_once():
                     pass
                 set_config(_folder_fwd_key(uid, fname), "0")
 
-        active_now = {
-            k for k, v in grants.items()
-            if _is_grant_record_valid(v, now)
-        }
-        for f in folders:
-            ft = str(get_config(f"folder_time_{uid}_{f}") or "").strip().lower()
-            try:
-                has_valid_ft = float(ft) > 0
-            except Exception:
-                has_valid_ft = False
-            has_grant = (make_folder_pass_id(f) in active_now) or (_folder_fwd_grant_key(f) in active_now)
-            if not has_valid_ft and not has_grant:
-                try:
-                    if has_folder_access_db(uid, f):
-                        revoke_folder_access_db(uid, f)
-                        changed = True
-                except Exception:
-                    pass
-
         if changed:
             save_user_grants(uid, grants)
             cleaned += 1
     set_config(marker, "1")
-    print(f"Safe folder pass cleanup v2 done: {cleaned} users cleaned.")
+    print(f"Safe folder pass cleanup v3 done: {cleaned} users synced/cleaned.")
 
 
 def auto_fix_old_users_timestamp():
@@ -1586,7 +1587,7 @@ def _compute_user_stats_bg(force_reload=False):
         revenue = get_total_revenue()
         if revenue <= 0:
             vip_price = float(str(get_config("price") or "29").strip() or "29")
-            fp_price = float(str(get_config("folder_price_golder") or "49").strip() or "49")
+            fp_price = float(str(get_config("folder_price_default") or "49").strip() or "49")
             revenue = (len(vip_users) * vip_price) + (sum(len(v) for v in folder_breakdown.values()) * fp_price)
 
         snap = {
@@ -1915,7 +1916,7 @@ def _build_plan_detail_panel(pid):
         f"<b>📦 {html.escape(pname)}</b> (<code>{html.escape(pid)}</code>)\n"
         f"• Price: <b>₹{html.escape(price)}</b> | Days: <b>{'LIFETIME' if days <= 0 else days}</b>\n"
         f"• Videos: <b>{vids_cnt}</b> | Demos: <b>{len(demos)}</b>\n"
-        f"• Folders: <b>{', '.join(html.escape(f) for f in folders_list) or 'ALL (Default)'}</b>"
+        f"• Folders: <b>{', '.join(html.escape(f) for f in folders_list) or 'NONE'}</b>"
         f"{extra_txt}"
     )
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
@@ -1997,7 +1998,7 @@ def go_home_cb(call):
     send_start_response(chat_id, uid=uid)
 
 
-# ================= DOWNLOAD (WATCH-ONLY • 10/BATCH • NO FORWARD) =================
+# ================= DOWNLOAD (10/BATCH • CLEAN NAME) =================
 def _build_unlocked_files_markup(uid):
     unlocked_folders = get_user_accessible_folders(uid)
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
@@ -2005,7 +2006,7 @@ def _build_unlocked_files_markup(uid):
         vid_count = len(get_cached_folder_videos(f))
         kb.add(
             telebot.types.InlineKeyboardButton(
-                f"👁️ {f.upper()} ({vid_count} VID) — WATCH ONLY",
+                f"📂 {f.upper()} ({vid_count} VID)",
                 callback_data=f"quick_open_{f}",
             )
         )
@@ -2032,7 +2033,7 @@ def _send_watch_only_batch(chat_id, uid, folder, offset=0):
     batch = vids[start : start + DL_BATCH_SIZE]
     next_offset = start + len(batch)
 
-    cap = get_video_caption_html(f"{folder} • Watch Only (No Forward)")
+    cap = get_video_caption_html(folder)
     sent_ids = []
     for v in batch:
         fid = v["file_id"] if isinstance(v, dict) else v
@@ -2061,7 +2062,7 @@ def _send_watch_only_batch(chat_id, uid, folder, offset=0):
     _clear_user_files_end_bar(chat_id, uid)
     end_msg = bot.send_message(
         chat_id,
-        f"<b>👁️ {html.escape(folder.upper())} — {start + 1} to {start + len(batch)} / {total} videos</b>",
+        f"<b>📂 {html.escape(folder.upper())} — {start + 1} to {start + len(batch)} / {total} videos</b>",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -2320,7 +2321,7 @@ def paid_plan_cb(call):
     )
 
 
-# ================= FOLDER PASSES (LOCK/UNLOCK • 10/BATCH • DOWNLOAD & FORWARD) =================
+# ================= FOLDER PASSES (LOCK -> QR -> UNLOCK & FORWARD) =================
 def _send_folder_batch(chat_id, uid, folder, offset=0):
     folder = _resolve_folder_name(folder)
     if not has_any_folder_access(uid, folder):
@@ -2338,7 +2339,7 @@ def _send_folder_batch(chat_id, uid, folder, offset=0):
     batch = vids[start : start + USER_BATCH_SIZE]
     next_offset = start + len(batch)
 
-    cap = get_video_caption_html(f"{folder} • Download & Forward")
+    cap = get_video_caption_html(folder)
     sent_ids = []
     for v in batch:
         fid = v["file_id"] if isinstance(v, dict) else v
@@ -2419,14 +2420,14 @@ def folder_pass_menu(call):
         if has_any_folder_access(uid, f):
             kb.add(
                 telebot.types.InlineKeyboardButton(
-                    f"🔓 {f.upper()} ({vid_count} VID) — DOWNLOAD / SHARE",
+                    f"🔓 {f.upper()} ({vid_count} VID)",
                     callback_data=f"fp_open_{f}",
                 )
             )
         else:
             kb.add(
                 telebot.types.InlineKeyboardButton(
-                    f"🔒 {f.upper()} ({vid_count} VID) — LOCK • ₹{price}",
+                    f"🔒 {f.upper()} • ₹{price}",
                     callback_data=f"buy_folder_{f}",
                 )
             )
@@ -2457,12 +2458,12 @@ def _approve_user_plan(uid, pid):
 
     if is_folder_pass_id(pid) or is_folder_fwd_pass_id(pid):
         fname = _resolve_folder_name(folder_from_pass_id(pid))
-        kb.add(telebot.types.InlineKeyboardButton(f"📥 DOWNLOAD / SHARE {fname.upper()}", callback_data=f"fp_open_{fname}"))
+        kb.add(telebot.types.InlineKeyboardButton(f"📥 OPEN {fname.upper()}", callback_data=f"fp_open_{fname}"))
         kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
-        note = "<b>📥 DOWNLOAD / SHARE button dabayein (10 videos aayengi, NEXT se baaki).</b>"
+        note = "<b>Pass unlock ho gaya hai — 10 videos aayengi, NEXT se baaki.</b>"
     else:
         kb.add(telebot.types.InlineKeyboardButton("📥 DOWNLOAD", callback_data="quick_download"))
-        note = "<b>📥 DOWNLOAD button dabayein (watch-only, forward/download band rahega).</b>"
+        note = "<b>📥 DOWNLOAD button dabayein.</b>"
 
     try:
         bot.send_message(
@@ -2565,7 +2566,7 @@ def adm_panel_requests_cb(call):
         )
 
 
-# --- SAFE SLOW BROADCAST FLOW (TEXT + PHOTO + VIDEO + PROGRESS + STOP) ---
+# --- SAFE SLOW BROADCAST FLOW ---
 @bot.callback_query_handler(func=lambda c: c.data == "adm_bc_home")
 def adm_bc_home_cb(call):
     if not is_admin(call.from_user.id):
@@ -2825,7 +2826,7 @@ def adm_f_fwdprice_cb(call):
     send_admin_prompt(call.message.chat.id, call.from_user.id, f"<b>📤 {html.escape(fname)} forward pass price bhejein:</b>", f"adm_f_open_{fkey}", "📂 BACK")
 
 
-# --- PLANS & DEMO TEXT EDIT (SHOWS EXISTING TEXT) ---
+# --- PLANS & DEMO TEXT EDIT ---
 @bot.callback_query_handler(func=lambda c: c.data == "adm_plans_menu")
 def adm_plans_menu_cb(call):
     if not is_admin(call.from_user.id):
@@ -3330,7 +3331,7 @@ def reply_download_btn(msg):
     for f in unlocked:
         kb_reply.add(f"📂 {f}")
     kb_reply.add("🏠 Menu")
-    bot.send_message(msg.chat.id, "<b>📥 YOUR UNLOCKED FOLDERS (WATCH ONLY):</b>", reply_markup=kb_reply, parse_mode="HTML")
+    bot.send_message(msg.chat.id, "<b>📥 YOUR UNLOCKED FOLDERS:</b>", reply_markup=kb_reply, parse_mode="HTML")
 
 
 @bot.message_handler(func=lambda m: m.text == "🏠 Menu")
