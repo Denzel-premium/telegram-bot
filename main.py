@@ -1190,7 +1190,6 @@ def run_safe_folder_pass_cleanup_once():
         return
     now = time.time()
     users = get_cached_users(force_reload=True)
-    folders = get_cached_folders(force_reload=True)
     cleaned = 0
     for uid in users[:MAX_STATS_SCAN_USERS]:
         sync_existing_folder_passes_for_user(uid)
@@ -1998,7 +1997,7 @@ def go_home_cb(call):
     send_start_response(chat_id, uid=uid)
 
 
-# ================= DOWNLOAD (10/BATCH • CLEAN NAME) =================
+# ================= DOWNLOAD (NEW FEATURE • 10/BATCH) =================
 def _build_unlocked_files_markup(uid):
     unlocked_folders = get_user_accessible_folders(uid)
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
@@ -2006,7 +2005,7 @@ def _build_unlocked_files_markup(uid):
         vid_count = len(get_cached_folder_videos(f))
         kb.add(
             telebot.types.InlineKeyboardButton(
-                f"📂 {f.upper()} ({vid_count} VID)",
+                f"📂 {f} ({vid_count} Vids)",
                 callback_data=f"quick_open_{f}",
             )
         )
@@ -2024,7 +2023,7 @@ def _send_watch_only_batch(chat_id, uid, folder, offset=0):
     vids = get_cached_folder_videos(folder)
     total = len(vids)
     if total == 0:
-        bot.send_message(chat_id, f"<b>📂 {html.escape(folder.upper())} me abhi koi video nahi hai.</b>", parse_mode="HTML")
+        bot.send_message(chat_id, f"<b>📂 {html.escape(folder)} me abhi koi video nahi hai.</b>", parse_mode="HTML")
         return
 
     start = max(0, int(offset))
@@ -2062,7 +2061,7 @@ def _send_watch_only_batch(chat_id, uid, folder, offset=0):
     _clear_user_files_end_bar(chat_id, uid)
     end_msg = bot.send_message(
         chat_id,
-        f"<b>📂 {html.escape(folder.upper())} — {start + 1} to {start + len(batch)} / {total} videos</b>",
+        f"<b>📂 {html.escape(folder)} — {start + 1} to {start + len(batch)} / {total} videos</b>",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -2176,9 +2175,9 @@ def _build_qr_payload(uid, pid, plan=None):
     price, _, _ = get_effective_plan_price(uid, pid, plan)
     upi_id = ((plan or {}).get("upi_id") or _get_default_upi() or "example@upi").strip()
     if is_folder_fwd_pass_id(pid):
-        title = f"SHARE/FWD PASS: {folder_from_pass_id(pid).upper()}"
+        title = f"SHARE/FWD PASS: {folder_from_pass_id(pid)}"
     elif is_folder_pass_id(pid):
-        title = f"FOLDER PASS: {folder_from_pass_id(pid).upper()}"
+        title = f"FOLDER PASS: {folder_from_pass_id(pid)}"
     elif is_premium_plan_id(pid):
         title = DEFAULT_PREMIUM_NAME.upper()
     else:
@@ -2321,90 +2320,12 @@ def paid_plan_cb(call):
     )
 
 
-# ================= FOLDER PASSES (LOCK -> QR -> UNLOCK & FORWARD) =================
-def _send_folder_batch(chat_id, uid, folder, offset=0):
-    folder = _resolve_folder_name(folder)
-    if not has_any_folder_access(uid, folder):
-        bot.send_message(chat_id, "<b>🔒 FOLDER LOCKED — Pehle pass lein.</b>", parse_mode="HTML")
-        return
-    vids = get_cached_folder_videos(folder)
-    total = len(vids)
-    if total == 0:
-        bot.send_message(chat_id, f"<b>📂 {html.escape(folder.upper())} me abhi koi video nahi hai.</b>", parse_mode="HTML")
-        return
-
-    start = max(0, int(offset))
-    if start >= total:
-        start = 0
-    batch = vids[start : start + USER_BATCH_SIZE]
-    next_offset = start + len(batch)
-
-    cap = get_video_caption_html(folder)
-    sent_ids = []
-    for v in batch:
-        fid = v["file_id"] if isinstance(v, dict) else v
-        try:
-            m = bot.send_video(chat_id, fid, caption=cap, parse_mode="HTML", protect_content=False)
-            sent_ids.append(m.message_id)
-            sent_videos.setdefault(uid, []).append(fid)
-        except Exception:
-            pass
-    if sent_ids:
-        set_expiry(uid, sent_ids, chat_id, time.time() + 1500)
-
-    user_folder_offset[(chat_id, uid, folder)] = next_offset
-    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-    if next_offset < total:
-        rem = total - next_offset
-        kb.add(
-            telebot.types.InlineKeyboardButton(
-                f"⏭️ NEXT {min(USER_BATCH_SIZE, rem)} VIDEOS ({next_offset}/{total})",
-                callback_data=f"fp_next_{folder}_{next_offset}",
-            )
-        )
-    kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
-    kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-
-    _clear_user_files_end_bar(chat_id, uid)
-    end_msg = bot.send_message(
-        chat_id,
-        f"<b>📤 {html.escape(folder.upper())} — {start + 1} to {start + len(batch)} / {total} sent</b>",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
-    user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
-
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("fp_open_"))
-def folder_pass_open_cb(call):
-    uid = call.from_user.id
-    folder = _resolve_folder_name(call.data.replace("fp_open_", "", 1).strip())
-    if not has_any_folder_access(uid, folder):
-        safe_answer_cb(call, "🔒 Yeh folder lock hai! Pehle pass lein.", alert=True)
-        return
-    safe_answer_cb(call, f"Opening {folder}...")
-    _send_folder_batch(call.message.chat.id, uid, folder, offset=0)
-
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("fp_next_"))
-def folder_pass_next_cb(call):
-    uid = call.from_user.id
-    rest = call.data.replace("fp_next_", "", 1)
-    folder_raw, off_s = rest.rsplit("_", 1)
-    folder = _resolve_folder_name(folder_raw.strip())
-    if not has_any_folder_access(uid, folder):
-        safe_answer_cb(call, "🔒 Yeh folder lock hai!", alert=True)
-        return
-    offset = int(off_s) if off_s.isdigit() else 0
-    safe_answer_cb(call, "Sending next 10...")
-    _send_folder_batch(call.message.chat.id, uid, folder, offset=offset)
-
-
+# ================= FOLDER PASSES (PURANE FLOW Jaisa) =================
 @bot.callback_query_handler(func=lambda c: c.data == "folder_pass_menu")
 def folder_pass_menu(call):
     folders = get_cached_folders()
     if not folders:
-        safe_answer_cb(call, "No folders", alert=True)
+        safe_answer_cb(call, "No folders available", alert=True)
         return
     safe_answer_cb(call)
     uid = call.from_user.id
@@ -2413,33 +2334,154 @@ def folder_pass_menu(call):
     _clear_user_demo_and_qr(msg.chat.id, uid, keep_qr_msg_id=msg.message_id)
     _clear_user_files_end_bar(msg.chat.id, uid, keep_msg_id=msg.message_id)
     _clear_user_start_messages(msg.chat.id, uid, keep_msg_id=msg.message_id)
+
+    default_text = "<b>📁 FOLDER PASSES</b>\n\n<i>Niche se folder select karke pass buy karein:</i>"
+    pass_instruction = get_config("pass_text")
+    text = f"<b>{html.escape(pass_instruction)}</b>" if pass_instruction else default_text
+
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     for f in folders:
         price = get_folder_pass_price(f, "49")
-        vid_count = len(get_cached_folder_videos(f))
-        if has_any_folder_access(uid, f):
-            kb.add(
-                telebot.types.InlineKeyboardButton(
-                    f"🔓 {f.upper()} ({vid_count} VID)",
-                    callback_data=f"fp_open_{f}",
-                )
+        v_count = len(get_cached_folder_videos(f))
+        is_unlocked = has_any_folder_access(uid, f)
+        status_text = " ✅ Unlocked" if is_unlocked else f" 🔒 • ₹{price}"
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"📂 {f} ({v_count} Vids){status_text}",
+                callback_data=f"view_folder_{f}",
             )
+        )
+    kb.add(telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"))
+    _edit_or_replace_menu(msg.chat.id, msg.message_id, text, kb, getattr(msg, "content_type", None), msg=msg)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("view_folder_"))
+def view_folder_cb(call):
+    safe_answer_cb(call)
+    uid = call.from_user.id
+    folder = _resolve_folder_name(call.data.replace("view_folder_", "", 1).strip())
+    price = get_folder_pass_price(folder, "49")
+    vids_count = len(get_cached_folder_videos(folder))
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    if is_admin(uid):
+        kb.add(telebot.types.InlineKeyboardButton("🔄 Test Send Videos", callback_data=f"refetch_pass_{folder}"))
+        kb.add(telebot.types.InlineKeyboardButton("🔙 Back to Folders", callback_data="folder_pass_menu"))
+        kb.add(telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"))
+        text = (
+            f"<b>⚙️ ADMIN FOLDER VIEW</b>\n\n"
+            f"📂 <b>Folder:</b> <code>{html.escape(folder)}</code>\n"
+            f"🎬 <b>Total Videos:</b> <code>{vids_count}</code>\n"
+            f"💰 <b>Current Price:</b> ₹{html.escape(str(price))}"
+        )
+    else:
+        is_unlocked = has_any_folder_access(uid, folder)
+        if is_unlocked:
+            kb.add(telebot.types.InlineKeyboardButton(f"📥 Download & Share {folder}", callback_data=f"refetch_pass_{folder}"))
+            status_info = f"✅ <b>Is folder ka Full Access Pass Unlocked hai!</b>\n🎬 <b>Available Videos:</b> <code>{vids_count}</code>"
         else:
-            kb.add(
-                telebot.types.InlineKeyboardButton(
-                    f"🔒 {f.upper()} • ₹{price}",
-                    callback_data=f"buy_folder_{f}",
-                )
-            )
-    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-    _edit_or_replace_menu(msg.chat.id, msg.message_id, "<b>📁 FOLDER PASSES</b>", kb, getattr(msg, "content_type", None), msg=msg)
+            kb.add(telebot.types.InlineKeyboardButton(f"💳 Buy Folder Pass (₹{price})", callback_data=f"buy_folder_{folder}"))
+            status_info = f"🔒 <b>Status:</b> Locked\n💰 <b>Pass Price:</b> ₹{html.escape(str(price))}\n🎬 <b>Total Videos:</b> <code>{vids_count}</code>"
+        kb.add(telebot.types.InlineKeyboardButton("🔙 Back to Folders", callback_data="folder_pass_menu"))
+        kb.add(telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"))
+        text = f"<b>📂 FOLDER:</b> <code>{html.escape(folder)}</code>\n\n{status_info}"
+
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("buy_folder_"))
 def buy_folder_cb(call):
     safe_answer_cb(call)
-    fname = call.data.replace("buy_folder_", "", 1).strip()
-    send_plan_card_with_qr(call.message.chat.id, call.from_user.id, make_folder_pass_id(fname), call.message.message_id, call.message, demo_opened=False)
+    uid = call.from_user.id
+    folder = _resolve_folder_name(call.data.replace("buy_folder_", "", 1).strip())
+    pid = make_folder_pass_id(folder)
+    price = get_folder_pass_price(folder, "49")
+    upi_id = (_get_default_upi() or "example@upi").strip()
+
+    user_pending_folder[uid] = pid
+    set_config(f"pending_type_{uid}", pid)
+
+    _clear_user_demo_and_qr(call.message.chat.id, uid)
+    _delete_ids_quietly(call.message.chat.id, [call.message.message_id])
+
+    upi_url = f"upi://pay?pa={upi_id}&pn=Premium&am={price}&cu=INR"
+    qr_api = f"https://api.qrserver.com/v1/create-qr-code/?size=250x250&margin=10&bgcolor=ffffff&color=000000&data={urllib.parse.quote(upi_url)}"
+    caption = (
+        f"<b>📂 BUY FOLDER PASS:</b> <code>{html.escape(folder)}</code>\n"
+        f"<b>💰 Amount:</b> ₹{html.escape(str(price))}\n"
+        f"<b>📌 UPI ID:</b> <code>{html.escape(upi_id)}</code>\n\n"
+        "👉 Payment karne ke baad <b>💳 I Have Paid</b> button dabayein aur Screenshot bhej dein!"
+    )
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        telebot.types.InlineKeyboardButton("💳 I Have Paid", callback_data=f"paid_folder_{folder}"),
+        telebot.types.InlineKeyboardButton("🔙 Back to Folders", callback_data="folder_pass_menu"),
+        telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"),
+    )
+    try:
+        qr_msg = bot.send_photo(call.message.chat.id, qr_api, caption=caption, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        qr_msg = bot.send_message(call.message.chat.id, caption, reply_markup=kb, parse_mode="HTML")
+    user_qr_msg_id[(call.message.chat.id, uid, pid)] = qr_msg.message_id
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("paid_folder_"))
+def paid_folder_prompt(call):
+    safe_answer_cb(call)
+    uid = call.from_user.id
+    folder = _resolve_folder_name(call.data.replace("paid_folder_", "", 1).strip())
+    pid = make_folder_pass_id(folder)
+    if _has_real_pending_request(uid):
+        bot.send_message(call.message.chat.id, "<b>⏳ AAPKA SCREENSHOT PEHLE SE REVIEW ME HAI. DUBARA NA BHEJEIN.</b>", parse_mode="HTML")
+        return
+    user_pending_folder[uid] = pid
+    set_config(f"pending_type_{uid}", pid)
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.add(telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"))
+    _delete_ids_quietly(call.message.chat.id, [call.message.message_id])
+    bot.send_message(
+        call.message.chat.id,
+        f"<b>📸 PAYMENT SCREENSHOT BHEJEIN</b>\n\n👉 Folder <code>{html.escape(folder)}</code> ke payment ka Screenshot abhi chat me bhej dein!",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("refetch_pass_"))
+def refetch_pass_cb(call):
+    uid = call.from_user.id
+    folder = _resolve_folder_name(call.data.replace("refetch_pass_", "", 1).strip())
+    if not has_any_folder_access(uid, folder):
+        safe_answer_cb(call, f"🔒 Folder {folder} ka pass buy karein!", alert=True)
+        return
+    safe_answer_cb(call, f"Sending {folder}...")
+    vids = get_cached_folder_videos(folder)
+    if not vids:
+        bot.send_message(call.message.chat.id, f"<b>❌ Folder {html.escape(folder)} currently empty hai.</b>", parse_mode="HTML")
+        return
+    cap = get_video_caption_html(f"{folder} • Auto-delete in 15 minutes")
+    sent_ids = []
+    for v in vids:
+        fid = v["file_id"] if isinstance(v, dict) else v
+        try:
+            m = bot.send_video(call.message.chat.id, fid, protect_content=False, caption=cap, parse_mode="HTML")
+            sent_ids.append(m.message_id)
+            sent_videos.setdefault(uid, []).append(fid)
+        except Exception:
+            pass
+    if sent_ids:
+        set_expiry(uid, sent_ids, call.message.chat.id, time.time() + 900)
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        telebot.types.InlineKeyboardButton("🔄 Re-fetch Videos", callback_data=f"refetch_pass_{folder}"),
+        telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"),
+    )
+    bot.send_message(
+        call.message.chat.id,
+        f"<b>⏳ 15 Minutes Timer Started for <code>{html.escape(folder)}</code> ({len(sent_ids)} videos sent)!</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("buy_fwd_"))
@@ -2458,9 +2500,9 @@ def _approve_user_plan(uid, pid):
 
     if is_folder_pass_id(pid) or is_folder_fwd_pass_id(pid):
         fname = _resolve_folder_name(folder_from_pass_id(pid))
-        kb.add(telebot.types.InlineKeyboardButton(f"📥 OPEN {fname.upper()}", callback_data=f"fp_open_{fname}"))
+        kb.add(telebot.types.InlineKeyboardButton(f"📂 Open Folder {fname}", callback_data=f"view_folder_{fname}"))
         kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
-        note = "<b>Pass unlock ho gaya hai — 10 videos aayengi, NEXT se baaki.</b>"
+        note = "<b>Aap niche button se Folder Passes open karke videos download aur share kar sakte hain!</b>"
     else:
         kb.add(telebot.types.InlineKeyboardButton("📥 DOWNLOAD", callback_data="quick_download"))
         note = "<b>📥 DOWNLOAD button dabayein.</b>"
