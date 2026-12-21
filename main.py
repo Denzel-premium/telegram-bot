@@ -792,7 +792,10 @@ def _is_grant_record_valid(info, now):
         return False
     granted_at = float(info.get("granted_at") or 0)
     expires_at = float(info.get("expires_at") or 0)
+    expired_at = float(info.get("expired_at") or 0)
     if granted_at <= 0 and expires_at <= 0:
+        return False
+    if expired_at > 0 and expired_at <= now:
         return False
     if expires_at > 0 and expires_at <= now:
         return False
@@ -878,22 +881,22 @@ def has_any_forward_pass(uid, now=None):
 
 
 def has_vip_download_access(uid, now=None):
-    """Isolated VIP / Download Videos access (never merged with Folder Passes)."""
+    """Isolated Main VIP / Download Videos access (never merged with Folder Passes)."""
     if is_admin(uid):
         return True
     if now is None:
         now = time.time()
     uid = int(uid)
-    active = get_active_grants(uid, now)
+    grants = load_user_grants(uid)
     for pid in ("ONLINE_VIP_PLAN", PREMIUM_PLAN_ID, "PREMIUM_PLAN"):
-        if pid in active:
-            return True
+        if pid in grants:
+            return _is_grant_record_valid(grants.get(pid), now)
+    if str(get_config(f"vip_viewer_{uid}") or "") == "1":
+        return True
     try:
-        if is_premium(uid):
-            return True
+        return bool(is_premium(uid))
     except Exception:
-        pass
-    return str(get_config(f"vip_viewer_{uid}") or "") == "1"
+        return False
 
 
 def is_plan_active(uid, plan_id, now=None):
@@ -909,7 +912,7 @@ def is_plan_active(uid, plan_id, now=None):
     return plan_id in active
 
 
-# STRICT LOCK: Non-admin users ONLY unlock folders via active folder passes
+# STRICT LOCK: Non-admin users ONLY unlock folders via active grants in user_grants_<uid>
 def has_any_folder_access(uid, folder, now=None):
     if is_admin(uid):
         return True
@@ -920,13 +923,13 @@ def has_any_folder_access(uid, folder, now=None):
     active = get_active_grants(uid, now)
 
     pass_keys = {
-        make_folder_pass_id(resolved),
-        make_folder_pass_id(folder),
-        f"{FOLDER_PASS_PREFIX}{_normalize_key(resolved)}",
-        _folder_fwd_grant_key(resolved),
-        _folder_fwd_grant_key(folder),
+        _normalize_key(make_folder_pass_id(resolved)),
+        _normalize_key(make_folder_pass_id(folder)),
+        _normalize_key(f"{FOLDER_PASS_PREFIX}{_normalize_key(resolved)}"),
+        _normalize_key(_folder_fwd_grant_key(resolved)),
+        _normalize_key(_folder_fwd_grant_key(folder)),
     }
-    return any(k in active for k in pass_keys)
+    return any(_normalize_key(k) in pass_keys for k in active)
 
 
 def get_user_accessible_folders(uid, now=None):
@@ -983,7 +986,15 @@ def grant_folder_pass_full_access(uid, folder):
     set_config(f"folder_time_{uid}_{resolved}", str(now))
     set_config(_folder_fwd_key(uid, resolved), "1")
     grants = load_user_grants(uid, force_reload=True)
-    rec = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0, "folder": fname}
+    rec = {
+        "granted_at": now,
+        "expires_at": 0,
+        "expired_at": 0,
+        "revoked": False,
+        "active": True,
+        "days": 0,
+        "folder": fname,
+    }
     grants[make_folder_pass_id(resolved)] = dict(rec)
     grants[_folder_fwd_grant_key(resolved)] = dict(rec)
     save_user_grants(uid, grants)
@@ -1007,7 +1018,14 @@ def grant_plan_access(uid, plan_id):
     expires_at = 0 if days <= 0 else now + (days * 86400)
 
     grants = load_user_grants(uid, force_reload=True)
-    grants[plan_id] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
+    grants[plan_id] = {
+        "granted_at": now,
+        "expires_at": expires_at,
+        "expired_at": 0,
+        "revoked": False,
+        "active": True,
+        "days": days,
+    }
     if plan_id == "ONLINE_VIP_PLAN":
         add_premium(uid)
         set_config(f"vip_time_{uid}", str(now))
@@ -1051,41 +1069,61 @@ def revoke_plan_access(uid, plan_id="ALL"):
     grants = load_user_grants(uid, force_reload=True)
     now = time.time()
 
+    def _mark_revoked(rec):
+        if not isinstance(rec, dict):
+            rec = {}
+        rec["revoked"] = True
+        rec["active"] = False
+        rec["expires_at"] = now
+        rec["expired_at"] = now
+        return rec
+
     if plan_id == "ALL":
         for pid in list(grants.keys()):
-            grants[pid]["expires_at"] = now
-            grants[pid]["expired_at"] = now
+            grants[pid] = _mark_revoked(grants.get(pid))
         save_user_grants(uid, grants)
         remove_premium(uid)
         set_config(f"vip_time_{uid}", "None")
         set_config(f"vip_viewer_{uid}", "0")
         for f in get_cached_folders():
-            revoke_folder_access_db(uid, f)
+            try:
+                revoke_folder_access_db(uid, f)
+            except Exception:
+                pass
             set_config(f"folder_time_{uid}_{f}", "None")
             set_config(_folder_fwd_key(uid, f), "0")
         _clear_pending_state(uid)
-        return
-
-    if is_folder_fwd_pass_id(plan_id) or is_folder_pass_id(plan_id):
+    elif is_folder_fwd_pass_id(plan_id) or is_folder_pass_id(plan_id):
         resolved = _resolve_folder_name(folder_from_pass_id(plan_id))
-        revoke_folder_access_db(uid, resolved)
+        try:
+            revoke_folder_access_db(uid, resolved)
+        except Exception:
+            pass
         set_config(f"folder_time_{uid}_{resolved}", "None")
         set_config(_folder_fwd_key(uid, resolved), "0")
-        for k in (make_folder_pass_id(resolved), _folder_fwd_grant_key(resolved), plan_id):
-            if k in grants:
-                grants[k]["expires_at"] = now
-                grants[k]["expired_at"] = now
+        target_norms = {
+            _normalize_key(make_folder_pass_id(resolved)),
+            _normalize_key(_folder_fwd_grant_key(resolved)),
+            _normalize_key(plan_id),
+        }
+        for k in list(grants.keys()):
+            if _normalize_key(k) in target_norms:
+                grants[k] = _mark_revoked(grants.get(k))
         save_user_grants(uid, grants)
-        return
+    else:
+        for k in list(grants.keys()):
+            if k == plan_id or _normalize_key(k) == _normalize_key(plan_id):
+                grants[k] = _mark_revoked(grants.get(k))
+        if plan_id in {"ONLINE_VIP_PLAN", PREMIUM_PLAN_ID, "PREMIUM_PLAN"}:
+            remove_premium(uid)
+            set_config(f"vip_time_{uid}", "None")
+            set_config(f"vip_viewer_{uid}", "0")
+        save_user_grants(uid, grants)
 
-    if plan_id in grants:
-        grants[plan_id]["expires_at"] = now
-        grants[plan_id]["expired_at"] = now
-    if plan_id == "ONLINE_VIP_PLAN":
-        remove_premium(uid)
-        set_config(f"vip_time_{uid}", "None")
-        set_config(f"vip_viewer_{uid}", "0")
-    save_user_grants(uid, grants)
+    invalidate_user_grants_cache(uid)
+    with _lock:
+        _stats_cache["ts"] = 0.0
+    _compute_user_stats_bg(force_reload=True)
 
 
 def has_pending_request(uid):
@@ -1107,6 +1145,36 @@ def _build_admin_payment_kb(uid, pid):
         telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"),
     )
     return kb
+
+
+def _set_admin_request_status(call, status_line, keep_detail_btn=True, uid=None):
+    msg = call.message
+    if not msg:
+        return
+    base_caption = (msg.caption or "").strip()
+    marker = "\n\n━━━━━━━━━━━━━━\n<b>STATUS:</b>"
+    if marker in base_caption:
+        base_caption = base_caption.split(marker, 1)[0].strip()
+    new_caption = f"{base_caption}{marker} {status_line}"
+
+    kb = None
+    if keep_detail_btn and uid is not None:
+        kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+        kb.add(telebot.types.InlineKeyboardButton("🔍 USER DETAIL", callback_data=f"adm_ud_{int(uid)}"))
+
+    try:
+        bot.edit_message_caption(
+            caption=new_caption,
+            chat_id=msg.chat.id,
+            message_id=msg.message_id,
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except Exception:
+        try:
+            bot.edit_message_reply_markup(chat_id=msg.chat.id, message_id=msg.message_id, reply_markup=kb)
+        except Exception:
+            pass
 
 
 def notify_admin_payment_request(uid, pid, file_id):
@@ -1219,6 +1287,9 @@ def sync_existing_folder_passes_for_user(uid):
     grants = load_user_grants(uid, force_reload=True)
     changed = False
     for f in get_cached_folders():
+        pid = make_folder_pass_id(f)
+        if pid in grants:
+            continue
         ft = str(get_config(f"folder_time_{uid}_{f}") or "").strip().lower()
         try:
             has_ft = float(ft) > 0
@@ -1228,16 +1299,22 @@ def sync_existing_folder_passes_for_user(uid):
             in_db = bool(has_folder_access_db(uid, f))
         except Exception:
             in_db = False
-        pid = make_folder_pass_id(f)
-        if (has_ft or in_db) and pid not in grants:
-            grants[pid] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0}
+        if has_ft or in_db:
+            grants[pid] = {
+                "granted_at": now,
+                "expires_at": 0,
+                "expired_at": 0,
+                "revoked": False,
+                "active": True,
+                "days": 0,
+            }
             changed = True
     if changed:
         save_user_grants(uid, grants)
 
 
 def run_safe_folder_pass_cleanup_once():
-    marker = "safe_folder_pass_cleanup_v3_done"
+    marker = "safe_folder_pass_cleanup_v4_done"
     if str(get_config(marker) or "") == "1":
         return
     now = time.time()
@@ -1262,6 +1339,8 @@ def run_safe_folder_pass_cleanup_once():
             except Exception:
                 has_valid_ft = False
             if granted_at <= 0 and expires_at <= 0 and not has_valid_ft:
+                info["revoked"] = True
+                info["active"] = False
                 info["expires_at"] = now
                 info["expired_at"] = now
                 grants[k] = info
@@ -1276,7 +1355,7 @@ def run_safe_folder_pass_cleanup_once():
             save_user_grants(uid, grants)
             cleaned += 1
     set_config(marker, "1")
-    print(f"Safe folder pass cleanup v3 done: {cleaned} users synced/cleaned.")
+    print(f"Safe folder pass cleanup v4 done: {cleaned} users synced/cleaned.")
 
 
 def auto_fix_old_users_timestamp():
@@ -1322,6 +1401,8 @@ def expiry_worker():
             for uid in get_cached_users()[:300]:
                 grants = load_user_grants(uid)
                 for pid, info in (grants or {}).items():
+                    if not _is_grant_record_valid(info, now):
+                        continue
                     exp = float((info or {}).get("expires_at") or 0)
                     if exp <= 0:
                         continue
@@ -1333,14 +1414,6 @@ def expiry_worker():
                             set_config(f"renew_warn_{uid}_{pid}", str(now))
                         except Exception:
                             pass
-                    elif rem <= 0 and float((info or {}).get("expired_at") or 0) == 0:
-                        last_exp_msg = float(get_config(f"renew_exp_{uid}_{pid}") or 0)
-                        if (now - last_exp_msg) > 86400:
-                            try:
-                                _send_auto_renew_offer(uid, pid, "PLAN EXPIRED — RENEW NOW")
-                                set_config(f"renew_exp_{uid}_{pid}", str(now))
-                            except Exception:
-                                pass
         except Exception as e:
             print("Expiry worker error:", e)
         time.sleep(120)
@@ -1529,12 +1602,6 @@ def _build_user_detail_card(uid):
 
 # ================= STATS & PLAN USERS ENGINE =================
 def _grant_is_active(info, now):
-    if info is None:
-        return False
-    if isinstance(info, bool):
-        return info
-    if isinstance(info, (int, float)):
-        return float(info) == 0 or float(info) > now
     if isinstance(info, dict):
         return _is_grant_record_valid(info, now)
     return False
@@ -1557,13 +1624,9 @@ def _collect_user_access_signals(uid, now, folders):
         elif _normalize_key(k).startswith("folder_pass_"):
             fp_folders.add(_resolve_folder_name(k.split("_", 2)[-1]))
 
-    for f in folders:
-        resolved = _resolve_folder_name(f)
-        if has_any_folder_access(uid, resolved, now):
-            fp_folders.add(resolved)
-
     expiring_soon = False
-    for k, info in (grants or {}).items():
+    for k in active_keys:
+        info = (grants or {}).get(k)
         if isinstance(info, dict):
             exp = float(info.get("expires_at") or 0)
             if 0 < (exp - now) <= EXPIRY_WARN_SECONDS:
@@ -2107,15 +2170,61 @@ def go_home_cb(call):
     send_start_response(chat_id, uid=uid)
 
 
-# ================= DOWNLOAD VIDEOS (MAIN VIP ONLY • 10/BATCH • PROTECTED) =================
-def _send_vip_download_batch(chat_id, uid, offset=0):
+# ================= DOWNLOAD VIDEOS (MAIN VIP CATEGORIES • 10/BATCH • PROTECTED) =================
+def _get_vip_download_categories():
+    plans = load_plans()
+    vip = plans.get("ONLINE_VIP_PLAN") or {}
+    cats = []
+    seen = set()
+
+    for f in (vip.get("folders") or []):
+        resolved = _resolve_folder_name(f)
+        if resolved and resolved.lower() not in seen:
+            seen.add(resolved.lower())
+            cats.append((resolved, get_cached_folder_videos(resolved)))
+
+    all_vids = collect_vip_download_videos()
+    if all_vids or not cats:
+        cats.insert(0, (f"All {DEFAULT_VIP_NAME}", all_vids))
+    return cats
+
+
+def _build_vip_categories_markup():
+    cats = _get_vip_download_categories()
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    for idx, (cname, vids) in enumerate(cats):
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"📁 {cname} ({len(vids)} Vids)",
+                callback_data=f"vip_cat_{idx}_0",
+            )
+        )
+    kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+    return kb, len(cats)
+
+
+def _send_vip_category_batch(chat_id, uid, cat_idx=0, offset=0):
     if not has_vip_download_access(uid):
-        bot.send_message(chat_id, f"<b>🔒 {DEFAULT_VIP_NAME} access nahi hai. Payment screenshot bhejein.</b>", parse_mode="HTML")
+        bot.send_message(
+            chat_id,
+            f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} access nahi hai. Payment screenshot bhejein.</b>",
+            parse_mode="HTML",
+        )
         return
-    vids = collect_vip_download_videos()
+
+    cats = _get_vip_download_categories()
+    if not cats:
+        bot.send_message(chat_id, "<b>📂 Download categories me abhi koi video nahi hai.</b>", parse_mode="HTML")
+        return
+
+    cat_idx = max(0, min(int(cat_idx), len(cats) - 1))
+    cname, vids = cats[cat_idx]
     total = len(vids)
     if total == 0:
-        bot.send_message(chat_id, "<b>📂 Download list me abhi koi video nahi hai.</b>", parse_mode="HTML")
+        kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+        kb.add(telebot.types.InlineKeyboardButton("🔙 CATEGORIES", callback_data="vip_cat_menu"))
+        kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+        bot.send_message(chat_id, f"<b>📁 {html.escape(cname)} me abhi koi video nahi hai.</b>", reply_markup=kb, parse_mode="HTML")
         return
 
     start = max(0, int(offset))
@@ -2124,7 +2233,7 @@ def _send_vip_download_batch(chat_id, uid, offset=0):
     batch = vids[start : start + DL_BATCH_SIZE]
     next_offset = start + len(batch)
 
-    cap = get_video_caption_html(DEFAULT_VIP_NAME)
+    cap = get_video_caption_html(f"{DEFAULT_VIP_NAME} • {cname}")
     sent_ids = []
     for v in batch:
         fid = v["file_id"] if isinstance(v, dict) else v
@@ -2138,26 +2247,59 @@ def _send_vip_download_batch(chat_id, uid, offset=0):
     if sent_ids:
         set_expiry(uid, sent_ids, chat_id, time.time() + 1500)
 
-    user_dl_offset[(chat_id, uid, "MAIN_VIP")] = next_offset
+    user_dl_offset[(chat_id, uid, f"VIP_CAT_{cat_idx}")] = next_offset
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     if next_offset < total:
         rem = total - next_offset
         kb.add(
             telebot.types.InlineKeyboardButton(
                 f"⏭️ NEXT {min(DL_BATCH_SIZE, rem)} ({next_offset}/{total})",
-                callback_data=f"vip_dl_next_{next_offset}",
+                callback_data=f"vip_cat_{cat_idx}_{next_offset}",
             )
         )
+    kb.add(telebot.types.InlineKeyboardButton("🔙 CATEGORIES", callback_data="vip_cat_menu"))
     kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
     _clear_user_files_end_bar(chat_id, uid)
     end_msg = bot.send_message(
         chat_id,
-        f"<b>📥 {html.escape(DEFAULT_VIP_NAME)} — {start + 1} to {start + len(batch)} / {total} videos</b>",
+        f"<b>📁 {html.escape(cname)} — {start + 1} to {start + len(batch)} / {total} videos</b>",
         reply_markup=kb,
         parse_mode="HTML",
     )
     user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "vip_cat_menu")
+def vip_cat_menu_cb(call):
+    safe_answer_cb(call)
+    uid = call.from_user.id
+    if not has_vip_download_access(uid):
+        bot.send_message(call.message.chat.id, f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} access nahi hai.</b>", parse_mode="HTML")
+        return
+    kb, _ = _build_vip_categories_markup()
+    _edit_or_replace_menu(
+        call.message.chat.id,
+        call.message.message_id,
+        f"<b>📥 {html.escape(DEFAULT_VIP_NAME)} — CATEGORIES</b>\n<b>Category chunein, 10-10 videos aayengi.</b>",
+        kb,
+        getattr(call.message, "content_type", None),
+        msg=call.message,
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("vip_cat_") and c.data != "vip_cat_menu")
+def vip_cat_fetch_cb(call):
+    uid = call.from_user.id
+    if not has_vip_download_access(uid):
+        safe_answer_cb(call, "🔒 Access nahi hai!", alert=True)
+        return
+    raw = call.data.replace("vip_cat_", "", 1)
+    idx_s, off_s = raw.split("_", 1) if "_" in raw else (raw, "0")
+    cat_idx = int(idx_s) if idx_s.isdigit() else 0
+    offset = int(off_s) if off_s.isdigit() else 0
+    safe_answer_cb(call, "Sending videos...")
+    _send_vip_category_batch(call.message.chat.id, uid, cat_idx=cat_idx, offset=offset)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "quick_download")
@@ -2173,7 +2315,14 @@ def quick_download_cb(call):
 
     if has_vip_download_access(uid):
         safe_answer_cb(call)
-        _send_vip_download_batch(chat_id, uid, offset=0)
+        kb, _ = _build_vip_categories_markup()
+        m = bot.send_message(
+            chat_id,
+            f"<b>📥 {html.escape(DEFAULT_VIP_NAME)} — CATEGORIES</b>\n<b>Jis category ki file dekhni hai uspe click karein.</b>",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        user_files_end_msg_id[(chat_id, uid)] = m.message_id
         return
 
     safe_answer_cb(call, f"🔒 {DEFAULT_VIP_NAME} access nahi hai! Screenshot bhejein.", alert=True)
@@ -2185,7 +2334,7 @@ def quick_download_cb(call):
     m = bot.send_message(
         chat_id,
         f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} DOWNLOAD ACCESS NAHI HAI</b>\n"
-        "<b>Payment screenshot bhejein (I Have Paid dabayein ya direct photo bhejein). Admin approve karte hi files yahin aayengi.</b>",
+        "<b>Payment screenshot bhejein (I Have Paid dabayein ya direct photo bhejein). Admin approve karte hi categories yahin aayengi.</b>",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -2215,7 +2364,7 @@ def vip_dl_next_cb(call):
     off_s = call.data.replace("vip_dl_next_", "", 1)
     offset = int(off_s) if off_s.isdigit() else 0
     safe_answer_cb(call, "Sending next 10...")
-    _send_vip_download_batch(call.message.chat.id, uid, offset=offset)
+    _send_vip_category_batch(call.message.chat.id, uid, cat_idx=0, offset=offset)
 
 
 # ================= PLANS: DEMOS PEHLE -> QR -> BUTTONS NICHE =================
@@ -2508,7 +2657,6 @@ def fp_open_cb(call):
         safe_answer_cb(call, f"Sending {folder}...")
         _send_folder_pass_batch(call.message.chat.id, uid, folder, offset=0)
         return
-    # Direct QR payment flow (no extra intermediate button hop)
     call.data = f"fp_buy_{idx_s}"
     fp_buy_cb(call)
 
@@ -3216,7 +3364,13 @@ def adm_approve_cb(call):
         safe_answer_cb(call, "Invalid user ID", alert=True)
         return
     uid = int(uid_s)
-    _approve_user_plan(uid, pid)
+    exp = _approve_user_plan(uid, pid)
+    _set_admin_request_status(
+        call,
+        f"✅ <b>APPROVED</b> (<code>{html.escape(pid)}</code> • {html.escape(format_expiry_text(exp))})",
+        keep_detail_btn=True,
+        uid=uid,
+    )
     safe_answer_cb(call, f"Approved {uid}")
 
 
@@ -3225,12 +3379,19 @@ def adm_reject_cb(call):
     if not is_admin(call.from_user.id):
         return
     payload = call.data.replace("adm_rej_", "", 1)
-    uid_s, _ = payload.split("_", 1) if "_" in payload else (payload, "")
+    uid_s, pid = payload.split("_", 1) if "_" in payload else (payload, "")
     if not uid_s.isdigit():
         safe_answer_cb(call, "Invalid user ID", alert=True)
         return
-    _reject_user_request(int(uid_s))
-    safe_answer_cb(call, f"Rejected {uid_s}")
+    uid = int(uid_s)
+    _reject_user_request(uid)
+    _set_admin_request_status(
+        call,
+        f"❌ <b>REJECTED</b> (<code>{html.escape(pid or 'REQUEST')}</code>)",
+        keep_detail_btn=True,
+        uid=uid,
+    )
+    safe_answer_cb(call, f"Rejected {uid}")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rev_"))
@@ -3243,11 +3404,26 @@ def adm_revoke_cb(call):
         return
     uid = int(uid_s)
     revoke_plan_access(uid, pid)
-    invalidate_user_grants_cache(uid)
-    _invalidate_stats_and_recompute(force_reload=True)
     safe_answer_cb(call, f"Revoked {pid} for {uid}", alert=True)
+
+    if getattr(call.message, "photo", None):
+        _set_admin_request_status(
+            call,
+            f"🚫 <b>REVOKED</b> (<code>{html.escape(pid)}</code>)",
+            keep_detail_btn=True,
+            uid=uid,
+        )
+        return
+
     text, kb = _build_user_detail_card(uid)
-    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+    _edit_or_replace_menu(
+        call.message.chat.id,
+        call.message.message_id,
+        text,
+        kb,
+        getattr(call.message, "content_type", None),
+        msg=call.message,
+    )
 
 
 @bot.callback_query_handler(func=lambda c: c.data in {"adm_plan_stats_btn", "adm_stats_rf"})
@@ -3517,7 +3693,13 @@ def reply_download_btn(msg):
     uid = msg.from_user.id
     track_user(uid, msg.from_user)
     if has_vip_download_access(uid):
-        _send_vip_download_batch(msg.chat.id, uid, offset=0)
+        kb, _ = _build_vip_categories_markup()
+        bot.send_message(
+            msg.chat.id,
+            f"<b>📥 {html.escape(DEFAULT_VIP_NAME)} — CATEGORIES</b>\n<b>Category chunein:</b>",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
         return
     user_pending_folder[uid] = "ONLINE_VIP_PLAN"
     set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
