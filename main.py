@@ -507,15 +507,19 @@ def get_user_category(uid, folders=None):
 
 
 # ================= USER INLINE MENU & START =================
-def build_main_menu():
-    text = get_config("start_text") or "Welcome"
+def build_main_menu_markup():
     inline = telebot.types.InlineKeyboardMarkup(row_width=1)
     inline.add(
         telebot.types.InlineKeyboardButton("📥 DOWNLOAD VIDEOS", callback_data="quick_download"),
         telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"),
         telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"),
     )
-    return f"<b>{html.escape(text)}</b>", inline
+    return inline
+
+
+def build_main_menu():
+    text = get_config("start_text") or "Welcome"
+    return f"<b>{html.escape(text)}</b>", build_main_menu_markup()
 
 
 @bot.message_handler(commands=["start"])
@@ -538,12 +542,36 @@ def start(msg):
 @bot.callback_query_handler(func=lambda c: c.data == "go_home")
 def go_home_cb(call):
     safe_answer_cb(call)
-    text, inline = build_main_menu()
+    inline = build_main_menu_markup()
+    msg = call.message
+    chat_id = msg.chat.id
+    message_id = msg.message_id
+
+    # Photo message (QR / banner / demo) par sirf buttons restore karo
+    if getattr(msg, "content_type", None) == "photo":
+        try:
+            bot.edit_message_reply_markup(chat_id, message_id, reply_markup=inline)
+            return
+        except Exception:
+            pass
+
+    # Text message par sirf buttons + short label restore karo (start_text dobara nahi)
     try:
-        bot.delete_message(call.message.chat.id, call.message.message_id)
+        bot.edit_message_text(
+            "<b>SELECT OPTION BELOW:</b>",
+            chat_id,
+            message_id,
+            reply_markup=inline,
+            parse_mode="HTML",
+        )
+        return
     except Exception:
         pass
-    bot.send_message(call.message.chat.id, text, reply_markup=inline, parse_mode="HTML")
+
+    try:
+        bot.edit_message_reply_markup(chat_id, message_id, reply_markup=inline)
+    except Exception:
+        bot.send_message(chat_id, "<b>SELECT OPTION BELOW:</b>", reply_markup=inline, parse_mode="HTML")
 
 
 # ================= USER DOWNLOAD, PLANS & DEMO (BUTTONS) =================
