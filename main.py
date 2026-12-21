@@ -713,6 +713,20 @@ def save_user_grants(uid, grants):
         _stats_cache["ts"] = 0.0
 
 
+def _is_grant_record_valid(info, now):
+    if not isinstance(info, dict):
+        return False
+    if info.get("revoked") is True or info.get("active") is False:
+        return False
+    granted_at = float(info.get("granted_at") or 0)
+    expires_at = float(info.get("expires_at") or 0)
+    if granted_at <= 0 and expires_at <= 0:
+        return False
+    if expires_at > 0 and expires_at <= now:
+        return False
+    return True
+
+
 def expand_plan_targets(plan_id, plans=None, seen=None):
     if plans is None:
         plans = load_plans()
@@ -754,7 +768,7 @@ def get_active_grants(uid, now=None):
     return {
         pid: info
         for pid, info in grants.items()
-        if float((info or {}).get("expires_at") or 0) == 0 or float((info or {}).get("expires_at") or 0) > now
+        if _is_grant_record_valid(info, now)
     }
 
 
@@ -776,8 +790,6 @@ def can_user_forward_folder(uid, folder, now=None):
     fname = _normalize_key(resolved)
     if not fname:
         return False
-    if str(get_config(_folder_fwd_key(uid, resolved)) or "").strip() == "1":
-        return True
     active = get_active_grants(uid, now)
     grant_key = _folder_fwd_grant_key(resolved)
     if grant_key in active:
@@ -798,9 +810,6 @@ def has_any_forward_pass(uid, now=None):
     active = get_active_grants(uid, now)
     for k in active:
         if is_folder_fwd_pass_id(k) or is_premium_plan_id(k):
-            return True
-    for f in get_cached_folders():
-        if str(get_config(_folder_fwd_key(uid, f)) or "").strip() == "1":
             return True
     return False
 
@@ -838,6 +847,7 @@ def has_any_folder_access(uid, folder, now=None):
     pass_keys = {
         make_folder_pass_id(resolved),
         make_folder_pass_id(folder),
+        f"{FOLDER_PASS_PREFIX}{_normalize_key(resolved)}",
         _folder_fwd_grant_key(resolved),
         _folder_fwd_grant_key(folder),
     }
@@ -851,19 +861,7 @@ def has_any_folder_access(uid, folder, now=None):
             if p.get("includes_all_passes", True) or resolved in (p.get("folders") or []):
                 return True
 
-    ft = str(get_config(f"folder_time_{uid}_{resolved}") or "").strip().lower()
-    try:
-        has_valid_time = float(ft) > 0
-    except Exception:
-        has_valid_time = False
-
-    if not has_valid_time:
-        return False
-
-    try:
-        return bool(has_folder_access_db(uid, resolved) or has_folder_access_db(uid, folder))
-    except Exception:
-        return False
+    return False
 
 
 def get_user_accessible_folders(uid, now=None):
@@ -1168,8 +1166,6 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
 
 # ================= SAFE ONE-TIME STARTUP CLEANUP & EXPIRY WORKER =================
 def run_safe_folder_pass_cleanup_once():
-    """Sirf un stale/unverified folder passes ko expire/revoke karta hai jinka valid
-    granted_at/expires_at aur valid folder_time nahi hai. Genuine buyers safe rehte hain."""
     marker = "safe_folder_pass_cleanup_v2_done"
     if str(get_config(marker) or "") == "1":
         return
@@ -1205,10 +1201,9 @@ def run_safe_folder_pass_cleanup_once():
                     pass
                 set_config(_folder_fwd_key(uid, fname), "0")
 
-        # Also clean orphan folder_access rows without valid folder_time or active grant
         active_now = {
             k for k, v in grants.items()
-            if float((v or {}).get("expires_at") or 0) == 0 or float((v or {}).get("expires_at") or 0) > now
+            if _is_grant_record_valid(v, now)
         }
         for f in folders:
             ft = str(get_config(f"folder_time_{uid}_{f}") or "").strip().lower()
@@ -1490,17 +1485,8 @@ def _grant_is_active(info, now):
     if isinstance(info, (int, float)):
         return float(info) == 0 or float(info) > now
     if isinstance(info, dict):
-        if info.get("revoked") is True or info.get("active") is False:
-            return False
-        exp = info.get("expires_at")
-        if exp is None or str(exp).strip() == "":
-            return True
-        try:
-            exp_f = float(exp)
-            return exp_f == 0 or exp_f > now
-        except Exception:
-            return True
-    return True
+        return _is_grant_record_valid(info, now)
+    return False
 
 
 def _collect_user_access_signals(uid, now, folders):
@@ -2030,6 +2016,10 @@ def _build_unlocked_files_markup(uid):
 
 
 def _send_watch_only_batch(chat_id, uid, folder, offset=0):
+    folder = _resolve_folder_name(folder)
+    if not has_any_folder_access(uid, folder):
+        bot.send_message(chat_id, "<b>🔒 FOLDER LOCKED — Pehle pass lein.</b>", parse_mode="HTML")
+        return
     vids = get_cached_folder_videos(folder)
     total = len(vids)
     if total == 0:
@@ -2332,6 +2322,10 @@ def paid_plan_cb(call):
 
 # ================= FOLDER PASSES (LOCK/UNLOCK • 10/BATCH • DOWNLOAD & FORWARD) =================
 def _send_folder_batch(chat_id, uid, folder, offset=0):
+    folder = _resolve_folder_name(folder)
+    if not has_any_folder_access(uid, folder):
+        bot.send_message(chat_id, "<b>🔒 FOLDER LOCKED — Pehle pass lein.</b>", parse_mode="HTML")
+        return
     vids = get_cached_folder_videos(folder)
     total = len(vids)
     if total == 0:
