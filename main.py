@@ -82,6 +82,10 @@ def _normalize_key(val):
     return str(val or "").strip().lower().replace("-", "_").replace(" ", "_")
 
 
+def _get_default_upi():
+    return str(get_config("upi_id") or get_config("upi") or "").strip()
+
+
 def _bucket_key(bucket):
     if bucket in {"ALL", "FP"}:
         return bucket
@@ -175,6 +179,7 @@ def discover_all_user_ids_from_db():
     for fn_name in (
         "get_premium_users",
         "get_all_premium_users",
+        "get_vip_users",
         "get_pending",
         "get_all_grants_uids",
         "get_folder_access_uids",
@@ -232,10 +237,6 @@ def collect_all_db_videos():
             if fid and fid not in vids:
                 vids.append(fid)
     return vids
-
-
-def _get_default_upi():
-    return str(get_config("upi_id") or get_config("upi") or "").strip()
 
 
 def default_plans():
@@ -368,11 +369,10 @@ def _sync_plan_demo_pointer(plan):
 
 
 def seed_existing_videos_and_folders_into_plans():
-    """Sirf VIP videos sync karta hai; demos aur trash ko auto-touch nahi karta."""
+    """Sirf VIP videos sync karta hai; demos aur trash ko auto-restore/touch nahi karta."""
     try:
         plans = load_plans(force_reload=True)
         changed = False
-
         vip = plans.setdefault("ONLINE_VIP_PLAN", {})
         db_vids = collect_all_db_videos()
         existing_vids = list(vip.get("videos") or [])
@@ -382,7 +382,6 @@ def seed_existing_videos_and_folders_into_plans():
                 changed = True
         if existing_vids != (vip.get("videos") or []):
             vip["videos"] = existing_vids
-
         if changed:
             vip["configured"] = True
             save_plans(plans)
@@ -391,7 +390,7 @@ def seed_existing_videos_and_folders_into_plans():
 
 
 def get_own_plan_demos(plan_id, plans=None):
-    """Sirf explicitly set demos return karta hai; paid videos ko kabhi demo me nahi daalta."""
+    """Sirf explicitly set demos return karta hai; paid/DB videos ko kabhi demo me nahi daalta."""
     if plans is None:
         plans = load_plans()
     plan = (plans or {}).get(plan_id) or {}
@@ -448,6 +447,20 @@ def get_sorted_configured_plans(plans):
         items.append((is_top_bundle, _plan_price_num(pdata), pid, pdata))
     items.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [(pid, pdata) for _, _, pid, pdata in items]
+
+
+def _plan_video_count_text(pid, pdata):
+    vids = list((pdata or {}).get("videos") or [])
+    if vids:
+        return f" • {len(vids)} VID"
+    flds = list((pdata or {}).get("folders") or [])
+    if flds:
+        total = sum(len(get_cached_folder_videos(f)) for f in flds)
+        return f" • {total} VID" if total else ""
+    if pid == "ONLINE_VIP_PLAN":
+        total = sum(len(get_cached_folder_videos(f)) for f in get_cached_folders())
+        return f" • {total} VID" if total else ""
+    return ""
 
 
 def get_demo_delete_seconds(plan_id=None):
@@ -1030,7 +1043,7 @@ def _build_user_detail_card(uid):
     return "\n".join(lines), kb
 
 
-# ================= USER STATS ENGINE (ALIAS + FOLDER PASS + BG) =================
+# ================= USER STATS ENGINE (ALIAS + FOLDER PASS + SCAN) =================
 def _grant_is_active(info, now):
     if info is None:
         return False
@@ -1121,6 +1134,93 @@ def _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans, grants_ma
     return False
 
 
+def scan_real_db_access_sources():
+    """Purane DB me vip / grants / folder pass (jaise golder) ke real sources dhoondhta hai (read-only)."""
+    now = time.time()
+    vip_users = set()
+    folder_passes = {}
+    matched_keys_sample = []
+
+    candidate_uids = set(discover_all_user_ids_from_db())
+    for fn_name in ("get_premium_users", "get_all_premium_users", "get_vip_users"):
+        fn = globals().get(fn_name)
+        if callable(fn):
+            try:
+                for x in (fn() or []):
+                    raw = x.get("user_id") if isinstance(x, dict) else x
+                    if str(raw).isdigit():
+                        candidate_uids.add(int(raw))
+                        vip_users.add(int(raw))
+            except Exception:
+                pass
+
+    conn = globals().get("conn") or globals().get("db_conn")
+    if conn is not None and hasattr(conn, "execute"):
+        try:
+            tables = [
+                r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            ]
+            for tbl in tables:
+                cols = [c[1] for c in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+                col_set = {c.lower() for c in cols}
+                if {"key", "value"} <= col_set or {"k", "v"} <= col_set:
+                    kcol = "key" if "key" in col_set else "k"
+                    vcol = "value" if "value" in col_set else "v"
+                    rows = conn.execute(f"SELECT {kcol}, {vcol} FROM {tbl}").fetchall()
+                    for k, v in rows:
+                        ks = str(k or "")
+                        ksl = ks.lower()
+                        vs = str(v or "")
+                        digits = "".join(ch if ch.isdigit() else " " for ch in ks).split()
+                        uid_guess = int(digits[-1]) if digits and digits[-1].isdigit() else None
+
+                        if "vip" in ksl and vs not in {"", "None", "none", "0", "false"}:
+                            if uid_guess:
+                                vip_users.add(uid_guess)
+                                candidate_uids.add(uid_guess)
+                            if len(matched_keys_sample) < 25:
+                                matched_keys_sample.append(f"{ks}={vs[:30]}")
+
+                        if any(tag in ksl for tag in ("golder", "folder_pass", "folder_time", "folder_access")):
+                            if vs not in {"", "None", "none", "0", "false"}:
+                                fname = "golder" if "golder" in ksl else _normalize_key(ks.split("_")[-1])
+                                if uid_guess:
+                                    candidate_uids.add(uid_guess)
+                                    folder_passes.setdefault(fname, set()).add(uid_guess)
+                                if len(matched_keys_sample) < 25:
+                                    matched_keys_sample.append(f"{ks}={vs[:30]}")
+        except Exception as e:
+            print("DB_SCAN_ERR:", repr(e))
+
+    folders = get_cached_folders()
+    for uid in sorted(candidate_uids)[:MAX_STATS_SCAN_USERS]:
+        grants = load_user_grants(uid)
+        for gk, ginfo in (grants or {}).items():
+            gkl = _normalize_key(gk)
+            if any(a in gkl for a in ("vip", "online_vip", "main_vip", "premium")):
+                if _grant_is_active(ginfo, now):
+                    vip_users.add(uid)
+            if "golder" in gkl or is_folder_pass_id(gk):
+                fname = "golder" if "golder" in gkl else _normalize_key(folder_from_pass_id(gk))
+                folder_passes.setdefault(fname, set()).add(uid)
+        for f in folders:
+            fl = _normalize_key(f)
+            try:
+                if has_folder_access_db(uid, f):
+                    folder_passes.setdefault(fl, set()).add(uid)
+            except Exception:
+                pass
+
+    return {
+        "candidates": len(candidate_uids),
+        "vip_users": sorted(vip_users),
+        "folder_passes": {k: sorted(v) for k, v in folder_passes.items()},
+        "sample_keys": matched_keys_sample,
+    }
+
+
 def _compute_user_stats_bg(force_reload=False):
     global _stats_computing
     try:
@@ -1129,8 +1229,8 @@ def _compute_user_stats_bg(force_reload=False):
         plans = load_plans(force_reload=force_reload)
         folders = get_cached_folders(force_reload=force_reload)
 
-        plan_users = {pid: [] for pid in plans.keys()}
-        folder_pass_users = []
+        plan_users = {pid: set() for pid in plans.keys()}
+        folder_pass_users = set()
         folder_breakdown = {}
         scanned = users[:MAX_STATS_SCAN_USERS]
 
@@ -1139,20 +1239,32 @@ def _compute_user_stats_bg(force_reload=False):
 
             for pid, pdata in plans.items():
                 if _user_matches_plan(pid, pdata, active_keys, has_legacy_vip, plans, grants_map=grants_map):
-                    plan_users[pid].append(uid)
+                    plan_users[pid].add(uid)
 
             if fp_folders:
-                folder_pass_users.append(uid)
+                folder_pass_users.add(uid)
                 for fn in fp_folders:
-                    folder_breakdown.setdefault(fn, []).append(uid)
+                    folder_breakdown.setdefault(fn, set()).add(uid)
+
+        scanned_set = set(scanned)
+        probe = scan_real_db_access_sources()
+        if "ONLINE_VIP_PLAN" in plan_users:
+            for u in probe["vip_users"]:
+                if u in scanned_set:
+                    plan_users["ONLINE_VIP_PLAN"].add(u)
+        for fname, f_uids in probe["folder_passes"].items():
+            for u in f_uids:
+                if u in scanned_set:
+                    folder_pass_users.add(u)
+                    folder_breakdown.setdefault(fname, set()).add(u)
 
         snap = {
             "total_users": len(users),
             "scanned_users": len(scanned),
             "all_users": users,
-            "plan_users": plan_users,
-            "folder_pass_users": folder_pass_users,
-            "folder_breakdown": folder_breakdown,
+            "plan_users": {k: sorted(v) for k, v in plan_users.items()},
+            "folder_pass_users": sorted(folder_pass_users),
+            "folder_breakdown": {k: sorted(v) for k, v in folder_breakdown.items()},
             "plans": plans,
             "ready": True,
         }
@@ -1589,7 +1701,7 @@ def quick_open_cb(call):
     user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
 
 
-# ================= PLANS (SIRF ADDED PLANS, NO FOLDER PASSES) =================
+# ================= PLANS (DIRECT QR + VIDEO COUNT, NO FOLDER PASSES) =================
 @bot.callback_query_handler(func=lambda c: c.data == "plans_menu")
 def plans_menu_cb(call):
     safe_answer_cb(call)
@@ -1610,13 +1722,14 @@ def plans_menu_cb(call):
         price, is_offer, rem_h = get_effective_plan_price(uid, pid, p)
         days = int(p.get("days") or 0)
         validity = "LIFETIME" if days <= 0 else f"{days}D"
+        vid_tag = _plan_video_count_text(pid, p)
         offer_tag = f" • OFFER {rem_h}H" if is_offer else ""
         active_tag = " ✅" if is_plan_active(uid, pid) else ""
         icon = "💎" if (pid == BUNDLE_ID or p.get("is_bundle")) else ("👑" if pid == "ONLINE_VIP_PLAN" else "📦")
         kb.add(
             telebot.types.InlineKeyboardButton(
-                f"{icon} {pname} ({validity}) • ₹{price}{offer_tag}{active_tag}",
-                callback_data=f"view_plan_{pid}",
+                f"{icon} {pname} ({validity}) • ₹{price}{vid_tag}{offer_tag}{active_tag}",
+                callback_data=f"buy_plan_{pid}",
             )
         )
 
@@ -1667,7 +1780,6 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
                     callback_data=f"vip_next_{pid}_{next_idx}",
                 )
             )
-    # Hamesha demo ke neeche I HAVE PAID
     kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
     return kb
@@ -1703,15 +1815,10 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     user_pending_folder[uid] = pid
     set_config(f"pending_type_{uid}", pid)
     demos = get_own_plan_demos(pid, plans)
-    if not demos:
-        kb = _build_plan_card_markup(uid, pid, [], next_idx=0, demo_opened=True, plan=plan)
-        bot.send_message(chat_id, "<b>ℹ️ Is plan ka demo set nahi hai. Payment ke liye neeche click karein:</b>", reply_markup=kb, parse_mode="HTML")
-        return
 
     prev_demo_ids = user_demo_msg_ids.pop((chat_id, uid), [])
     qr_mid = user_qr_msg_id.get((chat_id, uid, pid)) or old_message_id
 
-    # QR message ko upar rakho; uske purane buttons hatao taaki neeche wale bar me I HAVE PAID dikhe
     if qr_mid:
         try:
             bot.edit_message_reply_markup(chat_id, qr_mid, reply_markup=None)
@@ -1720,6 +1827,18 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
         user_qr_msg_id[(chat_id, uid, pid)] = qr_mid
 
     _delete_ids_quietly(chat_id, [m for m in prev_demo_ids if m != qr_mid])
+
+    if not demos:
+        kb = _build_plan_card_markup(uid, pid, [], next_idx=0, demo_opened=True, plan=plan)
+        bar_msg = bot.send_message(
+            chat_id,
+            "<b>ℹ️ Is plan ka demo set nahi hai.</b>",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        user_demo_msg_ids[(chat_id, uid)] = [bar_msg.message_id]
+        return
+
     sec = get_demo_delete_seconds(pid)
     batch_size = min(2, len(demos))
     total = len(demos)
@@ -1728,7 +1847,10 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     media_group = []
     for offset in range(batch_size):
         d = demos[(start_idx + offset) % total]
-        cap = f"<b>{html.escape(d.get('text') or f'DEMO {((start_idx + offset) % total) + 1}/{total}')}</b>\n<b>Auto-delete: {sec}s</b>"
+        cap = (
+            f"<b>{html.escape(d.get('text') or f'DEMO {((start_idx + offset) % total) + 1}/{total}')}</b>\n"
+            f"<b>Auto-delete: {sec}s</b>"
+        )
         if d.get("type") == "video" and d.get("file_id"):
             media_group.append(telebot.types.InputMediaVideo(d["file_id"], caption=cap, parse_mode="HTML"))
         elif d.get("type") == "photo" and d.get("file_id"):
@@ -1765,30 +1887,9 @@ def vip_next_demo_cb(call):
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("view_plan_"))
 def view_plan_cb(call):
-    pid = call.data.replace("view_plan_", "", 1)
-    plans = load_plans()
-    plan = plans.get(pid)
-    if not plan:
-        safe_answer_cb(call, "Plan not found", alert=True)
-        return
     safe_answer_cb(call)
-    uid = call.from_user.id
-    msg = call.message
-    price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
-    days = int(plan.get("days") or 0)
-    validity = "LIFETIME" if days <= 0 else f"{days} DAYS"
-    lines = [
-        f"<b>📦 {html.escape((plan.get('name') or pid).upper())}</b>",
-        f"<b>💰 PRICE: ₹{html.escape(str(price))}</b>",
-        f"<b>⏳ VALIDITY: {validity}</b>",
-    ]
-    demos = get_own_plan_demos(pid, plans)
-    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-    kb.add(telebot.types.InlineKeyboardButton(f"💳 BUY {(plan.get('name') or pid).upper()} ₹{price}", callback_data=f"buy_plan_{pid}"))
-    if demos:
-        kb.add(telebot.types.InlineKeyboardButton("👁️ WATCH DEMO", callback_data=f"vip_next_{pid}_0"))
-    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-    _edit_or_replace_menu(msg.chat.id, msg.message_id, "\n".join(lines), kb, getattr(msg, "content_type", None), msg=msg)
+    pid = call.data.replace("view_plan_", "", 1)
+    send_plan_card_with_qr(call.message.chat.id, call.from_user.id, pid, call.message.message_id, call.message)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("buy_plan_"))
@@ -2382,7 +2483,7 @@ def auto_save_channel(msg):
         save_plans(plans)
 
 
-# ================= ADMIN ENTRY =================
+# ================= ADMIN ENTRY & DEBUG =================
 @bot.message_handler(commands=["admin"])
 def admin_panel(msg):
     if not is_admin(msg.from_user.id):
@@ -2394,6 +2495,23 @@ def admin_panel(msg):
         print("ADMIN_PANEL_ERROR:", repr(e))
         traceback.print_exc()
         bot.send_message(msg.chat.id, "<b>🛠 ADMIN CONTROL PANEL</b>", reply_markup=_build_admin_panel_kb(), parse_mode="HTML")
+
+
+@bot.message_handler(commands=["statsdebug"])
+def stats_debug_cmd(msg):
+    if not is_admin(msg.from_user.id):
+        return
+    res = scan_real_db_access_sources()
+    fp_lines = [f"• {k}: {len(v)}" for k, v in sorted(res["folder_passes"].items())]
+    sample = "\n".join(html.escape(x) for x in res["sample_keys"][:12]) or "none"
+    text = (
+        "<b>🔎 DB ACCESS SCAN (READ-ONLY)</b>\n"
+        f"• Candidate UIDs: <b>{res['candidates']}</b>\n"
+        f"• VIP matched: <b>{len(res['vip_users'])}</b>\n"
+        + ("\n".join(fp_lines) + "\n" if fp_lines else "")
+        + f"<b>Sample keys:</b>\n<code>{sample}</code>"
+    )
+    bot.send_message(msg.chat.id, text, parse_mode="HTML")
 
 
 # ================= MEDIA & SCREENSHOT HANDLER =================
