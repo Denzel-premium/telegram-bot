@@ -590,7 +590,19 @@ def safe_answer_cb(call, text=None, alert=False):
         print("answer_callback_query error:", e)
 
 
-def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=None):
+def _is_photo_message(msg):
+    return bool(getattr(msg, "photo", None)) or getattr(msg, "content_type", None) == "photo"
+
+
+def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=None, msg=None):
+    if msg is not None and _is_photo_message(msg):
+        try:
+            bot.delete_message(chat_id, message_id)
+        except Exception:
+            pass
+        bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+        return
+
     if content_type == "photo":
         try:
             bot.edit_message_caption(text, chat_id, message_id, reply_markup=reply_markup, parse_mode="HTML")
@@ -608,7 +620,7 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
         bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
 
-def _clear_user_demo_and_qr(chat_id, uid):
+def _clear_user_demos_only(chat_id, uid):
     demo_ids = user_demo_msg_ids.pop((chat_id, uid), [])
     for mid in demo_ids:
         try:
@@ -616,14 +628,21 @@ def _clear_user_demo_and_qr(chat_id, uid):
         except Exception:
             pass
 
+
+def _clear_user_qr_only(chat_id, uid, keep_msg_id=None):
     keys_to_del = [k for k in user_qr_msg_id if k[0] == chat_id and k[1] == uid]
     for k in keys_to_del:
         qr_mid = user_qr_msg_id.pop(k, None)
-        if qr_mid:
+        if qr_mid and qr_mid != keep_msg_id:
             try:
                 bot.delete_message(chat_id, qr_mid)
             except Exception:
                 pass
+
+
+def _clear_user_demo_and_qr(chat_id, uid, keep_qr_msg_id=None):
+    _clear_user_demos_only(chat_id, uid)
+    _clear_user_qr_only(chat_id, uid, keep_msg_id=keep_qr_msg_id)
 
 
 # ================= STARTUP FIXERS & EXPIRY WORKER =================
@@ -813,13 +832,14 @@ def quick_download_cb(call):
     safe_answer_cb(call)
     uid = call.from_user.id
     msg = call.message
+    _clear_user_demo_and_qr(msg.chat.id, uid, keep_qr_msg_id=msg.message_id)
     kb, count = _build_unlocked_files_markup(uid)
     text = (
         "<b>📥 YOUR FILES / FOLDERS</b>\n<b>Jis file/folder par click karoge, uske videos milenge:</b>"
         if count
         else "<b>❌ KOI ACTIVE PLAN YA UNLOCKED FILE NAHI HAI.</b>"
     )
-    _edit_or_replace_menu(msg.chat.id, msg.message_id, text, kb, getattr(msg, "content_type", None))
+    _edit_or_replace_menu(msg.chat.id, msg.message_id, text, kb, getattr(msg, "content_type", None), msg=msg)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("quick_open_"))
@@ -853,6 +873,8 @@ def plans_menu_cb(call):
     safe_answer_cb(call)
     uid = call.from_user.id
     msg = call.message
+    _clear_user_demo_and_qr(msg.chat.id, uid, keep_qr_msg_id=msg.message_id)
+
     plans = load_plans()
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     sorted_plans = get_sorted_configured_plans(plans)
@@ -886,7 +908,7 @@ def plans_menu_cb(call):
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
     text = get_plans_menu_header() if sorted_plans else "<b>📦 ABHI KOI PLAN SET NAHI HUA HAI.</b>"
-    _edit_or_replace_menu(msg.chat.id, msg.message_id, text, kb, getattr(msg, "content_type", None))
+    _edit_or_replace_menu(msg.chat.id, msg.message_id, text, kb, getattr(msg, "content_type", None), msg=msg)
 
 
 def _build_qr_payload(uid, pid, plan):
@@ -924,6 +946,7 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
             kb.add(telebot.types.InlineKeyboardButton("👁️ WATCH DEMO", callback_data=f"vip_next_{pid}_0"))
         kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
     else:
+        # Demo ke baad I HAVE PAID nahi dikhega
         kb.add(telebot.types.InlineKeyboardButton(f"💳 BUY {pname} • ₹{price}", callback_data=f"buy_plan_{pid}"))
         if len(demos) > 1:
             kb.add(
@@ -932,7 +955,6 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
                     callback_data=f"vip_next_{pid}_{next_idx}",
                 )
             )
-        kb.add(telebot.types.InlineKeyboardButton("📸 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
 
     kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
     kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
@@ -950,12 +972,14 @@ def send_plan_card_with_qr(chat_id, uid, pid, old_message_id=None):
     _, qr_api, caption = _build_qr_payload(uid, pid, plan)
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan=plan)
 
-    qr_id = user_qr_msg_id.get((chat_id, uid, pid))
-    if old_message_id and old_message_id != qr_id:
-        try:
-            bot.delete_message(chat_id, old_message_id)
-        except Exception:
-            pass
+    _clear_user_demos_only(chat_id, uid)
+    old_qr_id = user_qr_msg_id.pop((chat_id, uid, pid), None)
+    for mid in {old_message_id, old_qr_id}:
+        if mid:
+            try:
+                bot.delete_message(chat_id, mid)
+            except Exception:
+                pass
     try:
         m = bot.send_photo(chat_id, qr_api, caption=caption, reply_markup=kb, parse_mode="HTML")
     except Exception:
@@ -1008,12 +1032,7 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if sent_demo_ids:
         set_expiry(uid, sent_demo_ids, chat_id, time.time() + sec)
 
-    prev_ids = user_demo_msg_ids.get((chat_id, uid), [])
-    for mid in prev_ids:
-        try:
-            bot.delete_message(chat_id, mid)
-        except Exception:
-            pass
+    _clear_user_demos_only(chat_id, uid)
     user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids)
 
     qr_id = user_qr_msg_id.get((chat_id, uid, pid))
@@ -1033,12 +1052,13 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
 
     next_idx = (start_idx + batch_size) % total
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=next_idx, demo_opened=True, plan=plan)
-    bot.send_message(
+    bar_msg = bot.send_message(
         chat_id,
-        f"<b>🎬 {(plan.get('name') or pid).upper()} DEMOS ({start_idx + 1}/{total}) • QR SAFE HAI</b>",
+        f"<b>🎬 {(plan.get('name') or pid).upper()} DEMOS ({start_idx + 1}/{total})</b>",
         reply_markup=kb,
         parse_mode="HTML",
     )
+    user_demo_msg_ids[(chat_id, uid)].append(bar_msg.message_id)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "view_plan_ONLINE_VIP_PLAN")
@@ -1081,6 +1101,9 @@ def view_plan_cb(call):
     safe_answer_cb(call)
 
     uid = call.from_user.id
+    msg = call.message
+    _clear_user_demo_and_qr(msg.chat.id, uid, keep_qr_msg_id=msg.message_id)
+
     price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
     days = int(plan.get("days") or 0)
     validity = "LIFETIME" if days <= 0 else f"{days} DAYS"
@@ -1109,8 +1132,7 @@ def view_plan_cb(call):
     kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
-    msg = call.message
-    _edit_or_replace_menu(msg.chat.id, msg.message_id, "\n".join(lines), kb, getattr(msg, "content_type", None))
+    _edit_or_replace_menu(msg.chat.id, msg.message_id, "\n".join(lines), kb, getattr(msg, "content_type", None), msg=msg)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("buy_plan_"))
@@ -1150,6 +1172,8 @@ def folder_pass_menu(call):
 
     uid = call.from_user.id
     msg = call.message
+    _clear_user_demo_and_qr(msg.chat.id, uid, keep_qr_msg_id=msg.message_id)
+
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     for f in folders:
         price = get_config(f"folder_price_{f}") or "49"
@@ -1166,7 +1190,7 @@ def folder_pass_menu(call):
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
     text = "<b>📁 FOLDER PASSES</b>\n<b>Apna folder chunein:</b>"
-    _edit_or_replace_menu(msg.chat.id, msg.message_id, text, kb, getattr(msg, "content_type", None))
+    _edit_or_replace_menu(msg.chat.id, msg.message_id, text, kb, getattr(msg, "content_type", None), msg=msg)
 
 
 # ================= CHANNEL AUTO SAVE =================
