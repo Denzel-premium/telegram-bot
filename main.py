@@ -5,13 +5,17 @@ import threading
 import time
 import urllib.parse
 import telebot
+from telebot import apihelper
 
 from config import ADMIN_ID, TOKEN
 from db import *
 
-bot = telebot.TeleBot(TOKEN)
+apihelper.CONNECT_TIMEOUT = 10
+apihelper.READ_TIMEOUT = 25
 
-# ================= STORAGE & CACHE =================
+bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=16)
+
+# ================= STORAGE & TTL CACHE =================
 temp_access = {}
 sent_videos = {}
 current_folder = {}
@@ -29,13 +33,60 @@ DEFAULT_DEMO_SECONDS = 300
 DEFAULT_PLANS_HEADER = "<b>📦 ALL PLANS & BUNDLES</b>\n<b>Apne hisab se plan ya bundle chunein.</b>"
 DEFAULT_VIP_NAME = "Main VIP"
 
+_lock = threading.RLock()
 _plans_cache = {"ts": 0.0, "data": None}
-_PLANS_CACHE_TTL = 30.0
+_folders_cache = {"ts": 0.0, "data": None}
+_users_cache = {"ts": 0.0, "data": None}
+_grants_cache = {}  # uid -> (ts, dict)
+
+_PLANS_CACHE_TTL = 45.0
+_FOLDERS_CACHE_TTL = 30.0
+_USERS_CACHE_TTL = 60.0
+_GRANTS_CACHE_TTL = 20.0
 
 
 def invalidate_plans_cache():
-    _plans_cache["ts"] = 0.0
-    _plans_cache["data"] = None
+    with _lock:
+        _plans_cache["ts"] = 0.0
+        _plans_cache["data"] = None
+
+
+def invalidate_user_grants_cache(uid):
+    with _lock:
+        _grants_cache.pop(int(uid), None)
+
+
+def get_cached_folders(force_reload=False):
+    now = time.time()
+    with _lock:
+        if (
+            not force_reload
+            and _folders_cache["data"] is not None
+            and (now - _folders_cache["ts"]) < _FOLDERS_CACHE_TTL
+        ):
+            return list(_folders_cache["data"])
+    data = list(get_folders() or [])
+    with _lock:
+        _folders_cache["data"] = data
+        _folders_cache["ts"] = time.time()
+    return list(data)
+
+
+def get_cached_users(force_reload=False):
+    now = time.time()
+    with _lock:
+        if (
+            not force_reload
+            and _users_cache["data"] is not None
+            and (now - _users_cache["ts"]) < _USERS_CACHE_TTL
+        ):
+            return list(_users_cache["data"])
+    db_users = list(get_all_users() or [])
+    merged = sorted(set(db_users + list(all_user_ids)))
+    with _lock:
+        _users_cache["data"] = merged
+        _users_cache["ts"] = time.time()
+    return list(merged)
 
 
 # ================= PLANS & EXPIRY HELPERS =================
@@ -48,7 +99,7 @@ def get_plans_menu_header():
 
 def collect_all_db_videos():
     vids = []
-    for f in (get_folders() or []):
+    for f in get_cached_folders():
         for v in (get_videos(f) or []):
             fid = v.get("file_id") if isinstance(v, dict) else v
             if fid and fid not in vids:
@@ -105,12 +156,13 @@ def default_plans():
 
 def load_plans(force_reload=False):
     now = time.time()
-    if (
-        not force_reload
-        and _plans_cache["data"] is not None
-        and (now - _plans_cache["ts"]) < _PLANS_CACHE_TTL
-    ):
-        return {k: dict(v) if isinstance(v, dict) else v for k, v in _plans_cache["data"].items()}
+    with _lock:
+        if (
+            not force_reload
+            and _plans_cache["data"] is not None
+            and (now - _plans_cache["ts"]) < _PLANS_CACHE_TTL
+        ):
+            return {k: dict(v) if isinstance(v, dict) else v for k, v in _plans_cache["data"].items()}
 
     raw = get_config("plans_registry")
     plans = default_plans()
@@ -149,15 +201,17 @@ def load_plans(force_reload=False):
         except Exception as e:
             print("load_plans error:", e)
 
-    _plans_cache["data"] = plans
-    _plans_cache["ts"] = now
+    with _lock:
+        _plans_cache["data"] = plans
+        _plans_cache["ts"] = time.time()
     return {k: dict(v) if isinstance(v, dict) else v for k, v in plans.items()}
 
 
 def save_plans(plans):
     set_config("plans_registry", json.dumps(plans))
-    _plans_cache["data"] = {k: dict(v) if isinstance(v, dict) else v for k, v in (plans or {}).items()}
-    _plans_cache["ts"] = time.time()
+    with _lock:
+        _plans_cache["data"] = {k: dict(v) if isinstance(v, dict) else v for k, v in (plans or {}).items()}
+        _plans_cache["ts"] = time.time()
 
 
 def seed_existing_videos_and_folders_into_plans():
@@ -176,7 +230,7 @@ def seed_existing_videos_and_folders_into_plans():
             vip["videos"] = existing_vids
 
         if str(get_config("vip_folders_seeded") or "") != "1":
-            db_folders = list(get_folders() or [])
+            db_folders = get_cached_folders(force_reload=True)
             existing_folders = list(vip.get("folders") or [])
             for f in db_folders:
                 if f not in existing_folders:
@@ -286,19 +340,32 @@ def parse_duration_to_seconds(raw):
     return None
 
 
-def load_user_grants(uid):
+def load_user_grants(uid, force_reload=False):
+    uid = int(uid)
+    now = time.time()
+    with _lock:
+        cached = _grants_cache.get(uid)
+        if not force_reload and cached and (now - cached[0]) < _GRANTS_CACHE_TTL:
+            return dict(cached[1])
     raw = get_config(f"user_grants_{uid}")
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    data = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = {}
+    with _lock:
+        _grants_cache[uid] = (time.time(), data)
+    return dict(data)
 
 
 def save_user_grants(uid, grants):
+    uid = int(uid)
     set_config(f"user_grants_{uid}", json.dumps(grants))
+    with _lock:
+        _grants_cache[uid] = (time.time(), dict(grants or {}))
 
 
 def expand_plan_targets(plan_id, plans=None, seen=None):
@@ -389,7 +456,7 @@ def _resolve_folder_name(folder):
     target = (folder or "").strip()
     if not target:
         return target
-    all_folders = list(get_folders() or [])
+    all_folders = get_cached_folders()
     if target in all_folders:
         return target
     low = target.lower()
@@ -426,7 +493,7 @@ def has_any_folder_access(uid, folder, now=None):
 
 
 def get_user_accessible_folders(uid, now=None):
-    all_folders = list(get_folders() or [])
+    all_folders = get_cached_folders()
     if is_admin(uid):
         return all_folders
 
@@ -504,7 +571,7 @@ def grant_plan_access(uid, plan_id):
     now = time.time()
     expires_at = 0 if days <= 0 else now + (days * 86400)
 
-    grants = load_user_grants(uid)
+    grants = load_user_grants(uid, force_reload=True)
     expanded = expand_plan_targets(plan_id, plans)
     for target_pid in expanded["plans"]:
         grants[target_pid] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
@@ -520,7 +587,7 @@ def grant_plan_access(uid, plan_id):
 
 def revoke_plan_access(uid, plan_id="ALL"):
     uid = int(uid)
-    grants = load_user_grants(uid)
+    grants = load_user_grants(uid, force_reload=True)
     plans = load_plans()
     now = time.time()
 
@@ -531,7 +598,7 @@ def revoke_plan_access(uid, plan_id="ALL"):
         save_user_grants(uid, grants)
         remove_premium(uid)
         set_config(f"vip_time_{uid}", "None")
-        for f in (get_folders() or []):
+        for f in get_cached_folders():
             revoke_folder_access_db(uid, f)
             set_config(f"folder_time_{uid}_{f}", "None")
         return
@@ -567,7 +634,7 @@ def _build_admin_payment_kb(uid, pid):
     kb = telebot.types.InlineKeyboardMarkup(row_width=3)
     kb.add(
         telebot.types.InlineKeyboardButton("✅ APPROVE", callback_data=f"adm_app_{uid}_{pid}"),
-        telebot.types.InlineKeyboardButton("❌ REJECT", callback_data=f"adm_rej_{uid}"),
+        telebot.types.InlineKeyboardButton("❌ REJECT", callback_data=f"adm_rej_{uid}_{pid}"),
         telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"),
     )
     return kb
@@ -682,9 +749,9 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
 def auto_fix_old_users_timestamp():
     try:
         seed_existing_videos_and_folders_into_plans()
-        users = list(set(list(get_all_users() or []) + list(all_user_ids)))
+        users = get_cached_users(force_reload=True)
         curr_time = str(time.time())
-        folders = get_folders() or []
+        folders = get_cached_folders(force_reload=True)
         for uid in users:
             if is_premium(uid):
                 v_t = get_config(f"vip_time_{uid}")
@@ -714,10 +781,12 @@ def expiry_worker():
                         pass
                 delete_expiry(item["_id"])
 
-            users = sorted(set(list(get_all_users() or []) + list(all_user_ids)))
+            users = get_cached_users()
             plans = load_plans()
             for uid in users:
                 grants = load_user_grants(uid)
+                if not grants:
+                    continue
                 changed = False
                 for pid, info in list(grants.items()):
                     exp = float(info.get("expires_at") or 0)
@@ -745,7 +814,7 @@ def expiry_worker():
                     save_user_grants(uid, grants)
         except Exception as e:
             print("Expiry worker error:", e)
-        time.sleep(30)
+        time.sleep(60)
 
 
 threading.Thread(target=expiry_worker, daemon=True).start()
@@ -769,7 +838,7 @@ def track_user(user_id):
 def get_user_category(uid, folders=None):
     active = get_active_grants(uid)
     if folders is None:
-        folders = get_folders() or []
+        folders = get_cached_folders()
     has_vip = is_plan_active(uid, "ONLINE_VIP_PLAN")
     unlocked_folders = [f for f in folders if has_any_folder_access(uid, f)]
     has_bundle = BUNDLE_ID in active
@@ -942,7 +1011,7 @@ def quick_open_cb(call):
     user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
 
 
-# ================= PLANS & DEMO (QR ABOVE, DEMO BELOW, NO BUY BUTTON ON DEMO) =================
+# ================= PLANS & DEMO =================
 @bot.callback_query_handler(func=lambda c: c.data == "plans_menu")
 def plans_menu_cb(call):
     safe_answer_cb(call)
@@ -1065,17 +1134,21 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if not demos:
         return
 
-    # Purane demo videos/photos hatao, lekin QR card upar hi rakho
     prev_demo_ids = user_demo_msg_ids.pop((chat_id, uid), [])
-    qr_mid = user_qr_msg_id.get((chat_id, uid, pid))
-    if not qr_mid:
-        _, qr_api, caption = _build_qr_payload(uid, pid, plan)
-        kb_qr = _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan=plan)
-        _delete_ids_quietly(chat_id, [old_message_id])
+    qr_mid = user_qr_msg_id.get((chat_id, uid, pid)) or old_message_id
+
+    if qr_mid:
         try:
-            qr_msg = bot.send_photo(chat_id, qr_api, caption=caption, reply_markup=kb_qr, parse_mode="HTML")
+            bot.edit_message_reply_markup(chat_id, qr_mid, reply_markup=None)
         except Exception:
-            qr_msg = bot.send_message(chat_id, caption, reply_markup=kb_qr, parse_mode="HTML")
+            pass
+        user_qr_msg_id[(chat_id, uid, pid)] = qr_mid
+    else:
+        _, qr_api, caption = _build_qr_payload(uid, pid, plan)
+        try:
+            qr_msg = bot.send_photo(chat_id, qr_api, caption=caption, parse_mode="HTML")
+        except Exception:
+            qr_msg = bot.send_message(chat_id, caption, parse_mode="HTML")
         qr_mid = qr_msg.message_id
         user_qr_msg_id[(chat_id, uid, pid)] = qr_mid
 
@@ -1119,7 +1192,6 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if sent_demo_ids:
         set_expiry(uid, sent_demo_ids, chat_id, time.time() + sec)
 
-    # Demo videos ke neeche clean navigation buttons (BUY button nahi)
     next_idx = (start_idx + batch_size) % total
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=next_idx, demo_opened=True, plan=plan)
     bar_msg = bot.send_message(
@@ -1239,7 +1311,7 @@ def paid_plan_cb(call):
 
 @bot.callback_query_handler(func=lambda c: c.data == "folder_pass_menu")
 def folder_pass_menu(call):
-    folders = get_folders() or []
+    folders = get_cached_folders()
     if not folders:
         safe_answer_cb(call, "No folders", alert=True)
         return
@@ -1312,11 +1384,14 @@ def adm_approve_cb(call):
     uid = int(uid_s)
     exp = _approve_user_plan(uid, pid)
     safe_answer_cb(call, f"Approved {uid}")
+    kb_rev = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb_rev.add(telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"))
     try:
         bot.edit_message_caption(
             f"<b>✅ APPROVED {uid} ({html.escape(pid)})</b>\n<b>⏳ EXPIRY: {format_expiry_text(exp)}</b>",
             call.message.chat.id,
             call.message.message_id,
+            reply_markup=kb_rev,
             parse_mode="HTML",
         )
     except Exception:
@@ -1328,22 +1403,53 @@ def adm_reject_cb(call):
     if not is_admin(call.from_user.id):
         safe_answer_cb(call, "Admin only", alert=True)
         return
-    uid_s = call.data.replace("adm_rej_", "", 1).strip()
+    payload = call.data.replace("adm_rej_", "", 1)
+    if "_" in payload:
+        uid_s, pid = payload.split("_", 1)
+    else:
+        uid_s, pid = payload.strip(), (get_config(f"pending_type_{payload.strip()}") or "ONLINE_VIP_PLAN")
     if not uid_s.isdigit():
         safe_answer_cb(call, "Invalid user", alert=True)
         return
     uid = int(uid_s)
     _reject_user_request(uid)
     safe_answer_cb(call, f"Rejected {uid}")
+
+    kb_fix = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb_fix.add(
+        telebot.types.InlineKeyboardButton("🔄 RE-UPDATE / APPROVE", callback_data=f"adm_app_{uid}_{pid}"),
+        telebot.types.InlineKeyboardButton("✏️ UPDATE PLAN", callback_data=f"adm_edit_{uid}"),
+        telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"),
+    )
     try:
         bot.edit_message_caption(
-            f"<b>❌ REJECTED {uid}</b>",
+            f"<b>❌ REJECTED {uid}</b>\n<b>Plan:</b> <code>{html.escape(pid)}</code>\n<b>Galti se reject hua ho ya update karna ho toh niche click karein:</b>",
             call.message.chat.id,
             call.message.message_id,
+            reply_markup=kb_fix,
             parse_mode="HTML",
         )
     except Exception:
         pass
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_edit_"))
+def adm_edit_plan_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    uid_s = call.data.replace("adm_edit_", "", 1).strip()
+    if not uid_s.isdigit():
+        safe_answer_cb(call, "Invalid user", alert=True)
+        return
+    uid = int(uid_s)
+    admin_states[call.from_user.id] = {"mode": "edit_user_plan", "target_uid": uid}
+    safe_answer_cb(call, "Plan ID bhejein")
+    bot.send_message(
+        call.message.chat.id,
+        f"<b>✏️ User <code>{uid}</code> ke liye naya PLAN_ID bhejein</b> (jaise <code>ONLINE_VIP_PLAN</code> ya <code>ALL_ACCESS_BUNDLE</code>):",
+        parse_mode="HTML",
+    )
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rev_"))
@@ -1659,13 +1765,13 @@ def broadcast_cmd(msg):
     if not is_admin(msg.from_user.id):
         return
     txt = msg.text.replace("/broadcast", "", 1).strip()
-    users = list(set(list(get_all_users() or []) + list(all_user_ids)))
+    users = get_cached_users()
     sent = 0
     for u in users:
         try:
             bot.send_message(u, f"<b>{html.escape(txt)}</b>", parse_mode="HTML")
             sent += 1
-            time.sleep(0.04)
+            time.sleep(0.03)
         except Exception:
             pass
     bot.reply_to(msg, f"<b>✅ SENT TO {sent} USERS</b>", parse_mode="HTML")
@@ -1675,8 +1781,8 @@ def broadcast_cmd(msg):
 def stats_cmd(msg):
     if not is_admin(msg.from_user.id):
         return
-    users = list(set(list(get_all_users() or []) + list(all_user_ids)))
-    folders = get_folders() or []
+    users = get_cached_users()
+    folders = get_cached_folders()
     counts = {"vip": 0, "folder": 0, "both": 0, "none": 0}
     for u in users:
         counts[get_user_category(u, folders)[0]] += 1
@@ -1698,7 +1804,7 @@ def setfolder_cmd(msg):
 
 @bot.message_handler(commands=["folders"])
 def folders_cmd(msg):
-    data = get_folders() or []
+    data = get_cached_folders()
     lines = ["<b>📂 FOLDERS</b>"]
     for f in data:
         lines.append(f"• <code>{html.escape(f)}</code> ({len(get_videos(f) or [])} vids) • ₹{get_config(f'folder_price_{f}') or '49'}")
@@ -1710,6 +1816,7 @@ def delfolder_cmd(msg):
     if is_admin(msg.from_user.id):
         delete_folder(msg.text.replace("/delfolder", "", 1).strip())
         invalidate_plans_cache()
+        get_cached_folders(force_reload=True)
         bot.reply_to(msg, "<b>🗑 FOLDER DELETED</b>", parse_mode="HTML")
 
 
@@ -1814,8 +1921,8 @@ def users_cmd(msg):
         return
     parts = msg.text.strip().split()
     cat = parts[1].lower() if len(parts) > 1 and parts[1].lower() in {"all", "vip", "folder", "both", "none"} else "all"
-    users = sorted(set(list(get_all_users() or []) + list(all_user_ids)))
-    folders = get_folders() or []
+    users = get_cached_users()
+    folders = get_cached_folders()
     lines = [f"<b>📋 USERS ({cat.upper()})</b>"]
     for u in users[:30]:
         c, badge = get_user_category(u, folders)
@@ -1876,8 +1983,8 @@ def offer_cmd(msg):
 def sendoffer_cmd(msg):
     if not is_admin(msg.from_user.id):
         return
-    users = sorted(set(list(get_all_users() or []) + list(all_user_ids)))
-    folders = get_folders() or []
+    users = get_cached_users()
+    folders = get_cached_folders()
     targets = [u for u in users if get_user_category(u, folders)[0] == "none"]
     offer_txt = get_config("offer_text") or "Special offer! Plans check karein."
     kb = telebot.types.InlineKeyboardMarkup()
@@ -1887,7 +1994,7 @@ def sendoffer_cmd(msg):
         try:
             bot.send_message(u, f"<b>🎁 {html.escape(offer_txt)}</b>", reply_markup=kb, parse_mode="HTML")
             sent += 1
-            time.sleep(0.04)
+            time.sleep(0.03)
         except Exception:
             pass
     bot.reply_to(msg, f"<b>✅ OFFER SENT TO {sent}/{len(targets)} NON-BUYERS</b>", parse_mode="HTML")
@@ -2019,6 +2126,34 @@ def handle_media(msg):
         )
 
 
+@bot.message_handler(
+    func=lambda m: is_admin(m.from_user.id)
+    and isinstance(admin_states.get(m.from_user.id), dict)
+    and admin_states[m.from_user.id].get("mode") == "edit_user_plan"
+)
+def admin_edit_user_plan_text(msg):
+    admin_id = msg.from_user.id
+    state = admin_states.get(admin_id) or {}
+    target_uid = state.get("target_uid")
+    new_pid = (msg.text or "").strip()
+    if not target_uid or not new_pid:
+        bot.reply_to(msg, "<b>Valid PLAN_ID bhejein.</b>", parse_mode="HTML")
+        return
+
+    user_pending_folder[target_uid] = new_pid
+    set_config(f"pending_type_{target_uid}", new_pid)
+    admin_states[admin_id] = None
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(telebot.types.InlineKeyboardButton(f"✅ APPROVE {new_pid}", callback_data=f"adm_app_{target_uid}_{new_pid}"))
+    bot.reply_to(
+        msg,
+        f"<b>✅ Updated! User <code>{target_uid}</code> ka plan ab <code>{html.escape(new_pid)}</code> hai.</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
 @bot.message_handler(func=lambda m: m.text == "📥 Download")
 def reply_download_btn(msg):
     uid = msg.from_user.id
@@ -2084,4 +2219,4 @@ def reply_open_folder(msg):
 
 
 print("Bot Running...")
-bot.infinity_polling(skip_pending=True)
+bot.infinity_polling(skip_pending=True, timeout=25, long_polling_timeout=25)
