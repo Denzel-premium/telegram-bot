@@ -3,6 +3,7 @@ import html
 import json
 import threading
 import time
+import traceback
 import urllib.parse
 import telebot
 from telebot import apihelper
@@ -81,7 +82,11 @@ def get_cached_folders(force_reload=False):
             and (now - _folders_cache["ts"]) < _FOLDERS_CACHE_TTL
         ):
             return list(_folders_cache["data"])
-    data = list(get_folders() or [])
+    try:
+        data = list(get_folders() or [])
+    except Exception as e:
+        print("get_folders error:", e)
+        data = list(_folders_cache["data"] or [])
     with _lock:
         _folders_cache["data"] = data
         _folders_cache["ts"] = time.time()
@@ -94,7 +99,11 @@ def get_cached_folder_videos(folder, force_reload=False):
         cached = _folder_vids_cache.get(folder)
         if not force_reload and cached and (now - cached[0]) < _FOLDER_VIDS_CACHE_TTL:
             return list(cached[1])
-    vids = list(get_videos(folder) or [])
+    try:
+        vids = list(get_videos(folder) or [])
+    except Exception as e:
+        print("get_videos error:", e)
+        vids = list(cached[1]) if cached else []
     with _lock:
         _folder_vids_cache[folder] = (time.time(), vids)
     return list(vids)
@@ -109,8 +118,12 @@ def get_cached_users(force_reload=False):
             and (now - _users_cache["ts"]) < _USERS_CACHE_TTL
         ):
             return list(_users_cache["data"])
-    db_users = list(get_all_users() or [])
-    merged = sorted(set(db_users + list(all_user_ids)))
+    try:
+        db_users = list(get_all_users() or [])
+    except Exception as e:
+        print("get_all_users error:", e)
+        db_users = list(_users_cache["data"] or [])
+    merged = sorted(set(int(u) for u in db_users if str(u).isdigit()) | {int(u) for u in all_user_ids if str(u).isdigit()})
     with _lock:
         _users_cache["data"] = merged
         _users_cache["ts"] = time.time()
@@ -292,7 +305,6 @@ def get_own_plan_demos(plan_id, plans=None):
         if d.get("file_id") or (d.get("text") or "").strip():
             out.append(d)
 
-    # Fallback: agar ONLINE_VIP_PLAN ya bundle me own demos nahi hain toh DB/bundle demos use karein
     if not out and plan_id == BUNDLE_ID:
         for sub_id in plan.get("included_plans") or ["ONLINE_VIP_PLAN"]:
             sub_demos = get_own_plan_demos(sub_id, plans)
@@ -1248,15 +1260,7 @@ def _build_users_page(cat="all", page=0, force_reload=False):
     return "\n".join(lines), kb
 
 
-def _build_admin_panel_menu():
-    rows = _build_admin_users_snapshot()
-    folders = get_cached_folders()
-    plans = load_plans()
-    text = (
-        f"<b>🛠 ADMIN CONTROL PANEL</b>\n"
-        f"• Total Users: <b>{len(rows)}</b> | Plans: <b>{len(plans)}</b> | Folders: <b>{len(folders)}</b>\n"
-        f"• Neeche buttons se users, plans, requests aur commands manage karein:"
-    )
+def _build_admin_panel_fallback_kb():
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
         telebot.types.InlineKeyboardButton("📋 USERS (7/PAGE)", callback_data="adm_users_all_0"),
@@ -1267,7 +1271,19 @@ def _build_admin_panel_menu():
         telebot.types.InlineKeyboardButton("📂 FOLDERS", callback_data="adm_panel_folders"),
     )
     kb.row(telebot.types.InlineKeyboardButton("🔄 SYNC VIP VIDEOS", callback_data="adm_panel_sync"))
-    return text, kb
+    return kb
+
+
+def _build_admin_panel_menu():
+    rows = _build_admin_users_snapshot()
+    folders = get_cached_folders()
+    plans = load_plans()
+    text = (
+        f"<b>🛠 ADMIN CONTROL PANEL</b>\n"
+        f"• Total Users: <b>{len(rows)}</b> | Plans: <b>{len(plans)}</b> | Folders: <b>{len(folders)}</b>\n"
+        f"• Neeche buttons se users, plans, requests aur commands manage karein:"
+    )
+    return text, _build_admin_panel_fallback_kb()
 
 
 # ================= USER INLINE MENU & START =================
@@ -1792,8 +1808,13 @@ def adm_panel_home_cb(call):
     if not is_admin(call.from_user.id):
         safe_answer_cb(call, "Admin only", alert=True)
         return
-    text, kb = _build_admin_panel_menu()
     safe_answer_cb(call)
+    try:
+        text, kb = _build_admin_panel_menu()
+    except Exception as e:
+        print("ADM_PANEL_HOME_ERR:", repr(e))
+        text = f"<b>🛠 ADMIN PANEL (SAFE MODE)</b>\n<code>{html.escape(str(e))}</code>"
+        kb = _build_admin_panel_fallback_kb()
     _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
 
 
@@ -1803,7 +1824,35 @@ def adm_panel_requests_cb(call):
         safe_answer_cb(call, "Admin only", alert=True)
         return
     safe_answer_cb(call)
-    requests_cmd(call.message)
+    pending = get_pending() or []
+    if not pending:
+        kb = telebot.types.InlineKeyboardMarkup()
+        kb.add(telebot.types.InlineKeyboardButton("🛠 BACK TO PANEL", callback_data="adm_panel_home"))
+        _edit_or_replace_menu(
+            call.message.chat.id,
+            call.message.message_id,
+            "<b>❌ NO PENDING REQUESTS</b>",
+            kb,
+            getattr(call.message, "content_type", None),
+            msg=call.message,
+        )
+        return
+    for d in pending:
+        uid = d["user_id"]
+        pid = get_config(f"pending_type_{uid}") or "ONLINE_VIP_PLAN"
+        price, _, _ = get_effective_plan_price(uid, pid)
+        bot.send_photo(
+            call.message.chat.id,
+            d["file_id"],
+            caption=(
+                f"<b>📩 USER:</b> <code>{uid}</code> • <code>{html.escape(pid)}</code> • ₹{price}\n"
+                f"<b>APPROVE:</b> <code>/approve {uid} {html.escape(pid)}</code>\n"
+                f"<b>REJECT:</b> <code>/reject {uid}</code>\n"
+                f"<b>REVOKE:</b> <code>/revoke {uid} {html.escape(pid)}</code>"
+            ),
+            reply_markup=_build_admin_payment_kb(uid, pid),
+            parse_mode="HTML",
+        )
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "adm_panel_plans")
@@ -2094,10 +2143,21 @@ def auto_save_channel(msg):
 # ================= ADMIN PANEL (BUTTONS + COMMANDS) =================
 @bot.message_handler(commands=["admin"])
 def admin_panel(msg):
-    if not is_admin(msg.from_user.id):
+    uid = msg.from_user.id
+    if not is_admin(uid):
         return
-    text, kb = _build_admin_panel_menu()
-    bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
+    try:
+        text, kb = _build_admin_panel_menu()
+        bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        print("ADMIN_PANEL_ERROR:", repr(e))
+        traceback.print_exc()
+        bot.send_message(
+            msg.chat.id,
+            f"<b>🛠 ADMIN PANEL (SAFE MODE)</b>\n<code>{html.escape(str(e))}</code>",
+            reply_markup=_build_admin_panel_fallback_kb(),
+            parse_mode="HTML",
+        )
 
 
 @bot.message_handler(commands=["plans", "planids"])
