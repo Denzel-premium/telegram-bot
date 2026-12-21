@@ -741,13 +741,14 @@ def can_user_forward_folder(uid, folder, now=None):
     if is_admin(uid):
         return True
     uid = int(uid)
-    fname = _normalize_key(_resolve_folder_name(folder))
+    resolved = _resolve_folder_name(folder)
+    fname = _normalize_key(resolved)
     if not fname:
         return False
-    if str(get_config(_folder_fwd_key(uid, fname)) or "").strip() == "1":
+    if str(get_config(_folder_fwd_key(uid, resolved)) or "").strip() == "1":
         return True
     active = get_active_grants(uid, now)
-    grant_key = _folder_fwd_grant_key(fname)
+    grant_key = _folder_fwd_grant_key(resolved)
     if grant_key in active:
         return True
     for k in active:
@@ -797,16 +798,32 @@ def is_plan_active(uid, plan_id, now=None):
 def has_any_folder_access(uid, folder, now=None):
     if is_admin(uid):
         return True
+    if now is None:
+        now = time.time()
     resolved = _resolve_folder_name(folder)
+    active = get_active_grants(uid, now)
+    pass_keys = {
+        make_folder_pass_id(resolved),
+        make_folder_pass_id(folder),
+        _folder_fwd_grant_key(resolved),
+        _folder_fwd_grant_key(folder),
+    }
+    if any(k in active for k in pass_keys):
+        return True
+    plans = load_plans()
+    for gid in active:
+        if is_premium_plan_id(gid):
+            p = plans.get(gid) or {}
+            if p.get("includes_all_passes", True) or resolved in (p.get("folders") or []):
+                return True
     try:
         if has_folder_access_db(uid, resolved) or has_folder_access_db(uid, folder):
-            return True
+            ft = str(get_config(f"folder_time_{uid}_{resolved}") or "").strip().lower()
+            if ft not in {"none", "null", "0", "false"}:
+                return True
     except Exception:
         pass
-    active = get_active_grants(uid, now)
-    pass_key = make_folder_pass_id(resolved)
-    fwd_key = _folder_fwd_grant_key(resolved)
-    return any(k in active for k in (pass_key, make_folder_pass_id(folder), fwd_key))
+    return False
 
 
 def get_user_accessible_folders(uid, now=None):
@@ -875,12 +892,10 @@ def grant_plan_access(uid, plan_id):
     price, _, _ = get_effective_plan_price(uid, plan_id)
     record_revenue_entry(uid, plan_id, price)
 
-    # 1) Folder Share/Forward pass -> sirf us folder ka forward/download grant
     if is_folder_fwd_pass_id(plan_id):
         grant_folder_forward_access(uid, folder_from_pass_id(plan_id))
         return 0
 
-    # 2) Single Folder pass -> sirf WAHI folder unlock (baaki folders lock rahenge)
     if is_folder_pass_id(plan_id):
         fname = _resolve_folder_name(folder_from_pass_id(plan_id))
         grant_folder_access_db(uid, fname)
@@ -890,7 +905,6 @@ def grant_plan_access(uid, plan_id):
         save_user_grants(uid, grants)
         return 0
 
-    # 3) DOWNLOAD VIDEOS / ONLINE_VIP_PLAN -> folders unlock NAHI karega
     plans = load_plans()
     plan = plans.get(plan_id) or {}
     days = int(plan.get("days") or 0)
@@ -903,7 +917,6 @@ def grant_plan_access(uid, plan_id):
         set_config(f"vip_time_{uid}", str(now))
         set_config(f"vip_viewer_{uid}", "1")
 
-    # Sirf explicit bundle/premium plan me folders unlock honge (VIP me nahi)
     if is_premium_plan_id(plan_id) or plan.get("is_bundle"):
         expanded = expand_plan_targets(plan_id, plans)
         for fname in expanded["folders"]:
@@ -1115,10 +1128,56 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
         bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
 
-# ================= STARTUP FIXERS, EXPIRY & AUTO-RENEW WORKER =================
+# ================= SAFE ONE-TIME STARTUP CLEANUP & EXPIRY WORKER =================
+def run_safe_folder_pass_cleanup_once():
+    """Sirf un purane/bugged folder passes ko expire karta hai jinka timestamp missing/invalid ho.
+    Genuine buyers (valid granted_at ya valid folder_time) ka access safe rehta hai."""
+    marker = "safe_folder_pass_cleanup_v1_done"
+    if str(get_config(marker) or "") == "1":
+        return
+    now = time.time()
+    users = get_cached_users(force_reload=True)
+    folders = get_cached_folders(force_reload=True)
+    cleaned = 0
+    for uid in users[:MAX_STATS_SCAN_USERS]:
+        grants = load_user_grants(uid, force_reload=True)
+        if not isinstance(grants, dict) or not grants:
+            continue
+        changed = False
+        for k, info in list(grants.items()):
+            if not (is_folder_pass_id(k) or is_folder_fwd_pass_id(k)):
+                continue
+            info = info or {}
+            granted_at = float(info.get("granted_at") or 0)
+            expires_at = float(info.get("expires_at") or 0)
+            fname = _resolve_folder_name(folder_from_pass_id(k))
+            ft = str(get_config(f"folder_time_{uid}_{fname}") or "").strip().lower()
+            has_valid_ft = False
+            try:
+                has_valid_ft = float(ft) > 0
+            except Exception:
+                has_valid_ft = False
+            if granted_at <= 0 and expires_at <= 0 and not has_valid_ft:
+                info["expires_at"] = now
+                info["expired_at"] = now
+                grants[k] = info
+                changed = True
+                try:
+                    revoke_folder_access_db(uid, fname)
+                except Exception:
+                    pass
+                set_config(_folder_fwd_key(uid, fname), "0")
+        if changed:
+            save_user_grants(uid, grants)
+            cleaned += 1
+    set_config(marker, "1")
+    print(f"Safe folder pass cleanup done: {cleaned} users cleaned.")
+
+
 def auto_fix_old_users_timestamp():
     try:
         seed_existing_videos_and_folders_into_plans()
+        run_safe_folder_pass_cleanup_once()
         get_cached_users(force_reload=True)
     except Exception as e:
         print("Auto-Fixer Error:", e)
@@ -1420,13 +1479,7 @@ def _collect_user_access_signals(uid, now, folders):
             fp_folders.add(_normalize_key(k.split("_", 2)[-1]))
 
     for f in folders:
-        try:
-            if has_folder_access_db(uid, f):
-                fp_folders.add(_normalize_key(f))
-        except Exception:
-            pass
-        ft = str(get_config(f"folder_time_{uid}_{f}") or "").strip().lower()
-        if ft and ft not in {"none", "null", "0", "false"}:
+        if has_any_folder_access(uid, f, now):
             fp_folders.add(_normalize_key(f))
 
     expiring_soon = False
