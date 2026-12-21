@@ -219,6 +219,37 @@ def _resolve_folder_name(folder):
     return target
 
 
+def get_folder_pass_price(folder, default="49"):
+    resolved = _resolve_folder_name(folder)
+    candidates = [
+        f"folder_price_{resolved}",
+        f"folder_price_{folder}",
+        f"folder_price_{resolved.lower()}",
+        f"folder_price_{_normalize_key(resolved)}",
+        "folder_price_golder",
+    ]
+    for key in candidates:
+        val = str(get_config(key) or "").strip()
+        if val and val.lower() not in {"none", "null"}:
+            return val
+    return str(default)
+
+
+def get_folder_fwd_price(folder, default="99"):
+    resolved = _resolve_folder_name(folder)
+    candidates = [
+        f"folder_fwd_price_{resolved}",
+        f"folder_fwd_price_{folder}",
+        f"folder_fwd_price_{resolved.lower()}",
+        f"folder_fwd_price_{_normalize_key(resolved)}",
+    ]
+    for key in candidates:
+        val = str(get_config(key) or "").strip()
+        if val and val.lower() not in {"none", "null"}:
+            return val
+    return str(default)
+
+
 def create_folder_safe(fname):
     clean = (fname or "").strip()
     if not clean:
@@ -723,7 +754,7 @@ def get_active_grants(uid, now=None):
     return {
         pid: info
         for pid, info in grants.items()
-        if float(info.get("expires_at") or 0) == 0 or float(info.get("expires_at") or 0) > now
+        if float((info or {}).get("expires_at") or 0) == 0 or float((info or {}).get("expires_at") or 0) > now
     }
 
 
@@ -800,8 +831,10 @@ def has_any_folder_access(uid, folder, now=None):
         return True
     if now is None:
         now = time.time()
+    uid = int(uid)
     resolved = _resolve_folder_name(folder)
     active = get_active_grants(uid, now)
+
     pass_keys = {
         make_folder_pass_id(resolved),
         make_folder_pass_id(folder),
@@ -810,20 +843,27 @@ def has_any_folder_access(uid, folder, now=None):
     }
     if any(k in active for k in pass_keys):
         return True
+
     plans = load_plans()
     for gid in active:
         if is_premium_plan_id(gid):
             p = plans.get(gid) or {}
             if p.get("includes_all_passes", True) or resolved in (p.get("folders") or []):
                 return True
+
+    ft = str(get_config(f"folder_time_{uid}_{resolved}") or "").strip().lower()
     try:
-        if has_folder_access_db(uid, resolved) or has_folder_access_db(uid, folder):
-            ft = str(get_config(f"folder_time_{uid}_{resolved}") or "").strip().lower()
-            if ft not in {"none", "null", "0", "false"}:
-                return True
+        has_valid_time = float(ft) > 0
     except Exception:
-        pass
-    return False
+        has_valid_time = False
+
+    if not has_valid_time:
+        return False
+
+    try:
+        return bool(has_folder_access_db(uid, resolved) or has_folder_access_db(uid, folder))
+    except Exception:
+        return False
 
 
 def get_user_accessible_folders(uid, now=None):
@@ -835,11 +875,9 @@ def get_user_accessible_folders(uid, now=None):
 
 def get_effective_plan_price(uid, plan_id, plan=None):
     if is_folder_fwd_pass_id(plan_id):
-        fname = folder_from_pass_id(plan_id)
-        return str(get_config(f"folder_fwd_price_{fname}") or "99"), False, 0
+        return get_folder_fwd_price(folder_from_pass_id(plan_id), "99"), False, 0
     if is_folder_pass_id(plan_id):
-        fname = folder_from_pass_id(plan_id)
-        return str(get_config(f"folder_price_{fname}") or "49"), False, 0
+        return get_folder_pass_price(folder_from_pass_id(plan_id), "49"), False, 0
     if plan is None:
         plan = load_plans().get(plan_id, {})
     default_p = DEFAULT_PREMIUM_PRICE if is_premium_plan_id(plan_id) else (get_config("price") or "29")
@@ -1130,9 +1168,9 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
 
 # ================= SAFE ONE-TIME STARTUP CLEANUP & EXPIRY WORKER =================
 def run_safe_folder_pass_cleanup_once():
-    """Sirf un purane/bugged folder passes ko expire karta hai jinka timestamp missing/invalid ho.
-    Genuine buyers (valid granted_at ya valid folder_time) ka access safe rehta hai."""
-    marker = "safe_folder_pass_cleanup_v1_done"
+    """Sirf un stale/unverified folder passes ko expire/revoke karta hai jinka valid
+    granted_at/expires_at aur valid folder_time nahi hai. Genuine buyers safe rehte hain."""
+    marker = "safe_folder_pass_cleanup_v2_done"
     if str(get_config(marker) or "") == "1":
         return
     now = time.time()
@@ -1141,8 +1179,8 @@ def run_safe_folder_pass_cleanup_once():
     cleaned = 0
     for uid in users[:MAX_STATS_SCAN_USERS]:
         grants = load_user_grants(uid, force_reload=True)
-        if not isinstance(grants, dict) or not grants:
-            continue
+        if not isinstance(grants, dict):
+            grants = {}
         changed = False
         for k, info in list(grants.items()):
             if not (is_folder_pass_id(k) or is_folder_fwd_pass_id(k)):
@@ -1152,7 +1190,6 @@ def run_safe_folder_pass_cleanup_once():
             expires_at = float(info.get("expires_at") or 0)
             fname = _resolve_folder_name(folder_from_pass_id(k))
             ft = str(get_config(f"folder_time_{uid}_{fname}") or "").strip().lower()
-            has_valid_ft = False
             try:
                 has_valid_ft = float(ft) > 0
             except Exception:
@@ -1167,11 +1204,32 @@ def run_safe_folder_pass_cleanup_once():
                 except Exception:
                     pass
                 set_config(_folder_fwd_key(uid, fname), "0")
+
+        # Also clean orphan folder_access rows without valid folder_time or active grant
+        active_now = {
+            k for k, v in grants.items()
+            if float((v or {}).get("expires_at") or 0) == 0 or float((v or {}).get("expires_at") or 0) > now
+        }
+        for f in folders:
+            ft = str(get_config(f"folder_time_{uid}_{f}") or "").strip().lower()
+            try:
+                has_valid_ft = float(ft) > 0
+            except Exception:
+                has_valid_ft = False
+            has_grant = (make_folder_pass_id(f) in active_now) or (_folder_fwd_grant_key(f) in active_now)
+            if not has_valid_ft and not has_grant:
+                try:
+                    if has_folder_access_db(uid, f):
+                        revoke_folder_access_db(uid, f)
+                        changed = True
+                except Exception:
+                    pass
+
         if changed:
             save_user_grants(uid, grants)
             cleaned += 1
     set_config(marker, "1")
-    print(f"Safe folder pass cleanup done: {cleaned} users cleaned.")
+    print(f"Safe folder pass cleanup v2 done: {cleaned} users cleaned.")
 
 
 def auto_fix_old_users_timestamp():
@@ -2362,7 +2420,7 @@ def folder_pass_menu(call):
     _clear_user_start_messages(msg.chat.id, uid, keep_msg_id=msg.message_id)
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     for f in folders:
-        price = get_config(f"folder_price_{f}") or "49"
+        price = get_folder_pass_price(f, "49")
         vid_count = len(get_cached_folder_videos(f))
         if has_any_folder_access(uid, f):
             kb.add(
@@ -2681,8 +2739,8 @@ def adm_folders_menu_cb(call):
     folders = get_cached_folders()
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     for f in folders:
-        price = get_config(f"folder_price_{f}") or "49"
-        fwd_price = get_config(f"folder_fwd_price_{f}") or "99"
+        price = get_folder_pass_price(f, "49")
+        fwd_price = get_folder_fwd_price(f, "99")
         cnt = len(get_cached_folder_videos(f))
         fkey = _short_key(_folder_keys, f)
         kb.add(telebot.types.InlineKeyboardButton(f"📂 {f} ({cnt} vid • ₹{price} • FWD ₹{fwd_price})", callback_data=f"adm_f_open_{fkey}"))
@@ -2708,8 +2766,8 @@ def adm_folder_open_cb(call):
     safe_answer_cb(call)
     fkey = call.data.replace("adm_f_open_", "", 1)
     fname = _resolve_key(_folder_keys, fkey)
-    price = get_config(f"folder_price_{fname}") or "49"
-    fwd_price = get_config(f"folder_fwd_price_{fname}") or "99"
+    price = get_folder_pass_price(fname, "49")
+    fwd_price = get_folder_fwd_price(fname, "99")
     cnt = len(get_cached_folder_videos(fname))
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -3246,11 +3304,15 @@ def admin_state_text_handler(msg):
         text, kb = _build_plan_detail_panel(pid)
         bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
     elif mode == "adm_folder_price":
-        set_config(f"folder_price_{state.get('folder')}", raw)
+        fname = _resolve_folder_name(state.get("folder"))
+        set_config(f"folder_price_{fname}", raw)
+        set_config(f"folder_price_{fname.lower()}", raw)
         clear_admin_state(admin_id)
         bot.reply_to(msg, "<b>✅ Folder pass price updated</b>", parse_mode="HTML")
     elif mode == "adm_folder_fwd_price":
-        set_config(f"folder_fwd_price_{state.get('folder')}", raw)
+        fname = _resolve_folder_name(state.get("folder"))
+        set_config(f"folder_fwd_price_{fname}", raw)
+        set_config(f"folder_fwd_price_{fname.lower()}", raw)
         clear_admin_state(admin_id)
         bot.reply_to(msg, "<b>✅ Forward pass price updated</b>", parse_mode="HTML")
     elif mode == "adm_set_upi":
