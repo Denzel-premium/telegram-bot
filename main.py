@@ -417,42 +417,43 @@ def record_revenue_entry(uid, pid, amount):
         amt = 0.0
     if amt <= 0:
         return
-    raw = get_config("revenue_ledger")
-    entries = []
-    if raw:
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, list):
-                entries = parsed
-        except Exception:
-            entries = []
-    entries.append({"uid": int(uid), "pid": str(pid), "amount": amt, "ts": time.time()})
-    set_config("revenue_ledger", json.dumps(entries[-5000:]))
     with _lock:
+        raw = get_config("revenue_ledger")
+        entries = []
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    entries = parsed
+            except Exception:
+                entries = []
+        entries.append({"uid": int(uid), "pid": str(pid), "amount": amt, "ts": time.time()})
+        set_config("revenue_ledger", json.dumps(entries[-5000:]))
         _stats_cache["ts"] = 0.0
 
 
 def record_approval_ledger(uid, pid, expires_at=0, days=0):
     now = time.time()
     date_str = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d")
-    raw = get_config("approval_ledger")
-    entries = []
-    if raw:
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, list):
-                entries = parsed
-        except Exception:
-            entries = []
-    entries.append({
-        "uid": int(uid),
-        "pid": str(pid),
-        "ts": now,
-        "date": date_str,
-        "expires_at": float(expires_at or 0),
-        "days": int(days or 0),
-    })
-    set_config("approval_ledger", json.dumps(entries[-10000:]))
+    with _lock:
+        raw = get_config("approval_ledger")
+        entries = []
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    entries = parsed
+            except Exception:
+                entries = []
+        entries.append({
+            "uid": int(uid),
+            "pid": str(pid),
+            "ts": now,
+            "date": date_str,
+            "expires_at": float(expires_at or 0),
+            "days": int(days or 0),
+        })
+        set_config("approval_ledger", json.dumps(entries[-10000:]))
 
 
 def load_approval_ledger():
@@ -480,7 +481,7 @@ def get_total_revenue():
     return total
 
 
-# ================= PLANS & PREMIUM PLAN HELPERS =================
+# ================= PLANS & MAIN VIP HELPERS =================
 def get_plans_menu_header():
     custom = (get_config("plans_header_text") or "").strip()
     if custom:
@@ -495,6 +496,15 @@ def collect_all_db_videos():
             fid = v.get("file_id") if isinstance(v, dict) else v
             if fid and fid not in vids:
                 vids.append(fid)
+    return vids
+
+
+def collect_vip_download_videos():
+    plans = load_plans()
+    vids = list((plans.get("ONLINE_VIP_PLAN") or {}).get("videos") or [])
+    for fid in collect_all_db_videos():
+        if fid not in vids:
+            vids.append(fid)
     return vids
 
 
@@ -590,6 +600,8 @@ def load_plans(force_reload=False):
                         merged["folders"] = []
                     if not isinstance(merged.get("included_plans"), list):
                         merged["included_plans"] = []
+                    if pid == "ONLINE_VIP_PLAN":
+                        merged["name"] = DEFAULT_VIP_NAME
                     if is_premium_plan_id(pid):
                         merged["name"] = (merged.get("name") or DEFAULT_PREMIUM_NAME).strip() or DEFAULT_PREMIUM_NAME
                         merged["price"] = str(merged.get("price") or DEFAULT_PREMIUM_PRICE).strip() or DEFAULT_PREMIUM_PRICE
@@ -609,8 +621,8 @@ def load_plans(force_reload=False):
 
 
 def save_plans(plans):
-    set_config("plans_registry", json.dumps(plans))
     with _lock:
+        set_config("plans_registry", json.dumps(plans))
         _plans_cache["data"] = {k: dict(v) if isinstance(v, dict) else v for k, v in (plans or {}).items()}
         _plans_cache["ts"] = time.time()
         _stats_cache["ts"] = 0.0
@@ -645,6 +657,9 @@ def seed_existing_videos_and_folders_into_plans():
                 changed = True
         if existing_vids != (vip.get("videos") or []):
             vip["videos"] = existing_vids
+        if vip.get("name") != DEFAULT_VIP_NAME:
+            vip["name"] = DEFAULT_VIP_NAME
+            changed = True
         if changed:
             vip["configured"] = True
             save_plans(plans)
@@ -724,7 +739,7 @@ def _plan_video_count_text(pid, pdata):
         total = sum(len(get_cached_folder_videos(f)) for f in flds)
         return f" • {total} VID" if total else ""
     if pid == "ONLINE_VIP_PLAN":
-        total = sum(len(get_cached_folder_videos(f)) for f in get_cached_folders())
+        total = len(collect_vip_download_videos())
         return f" • {total} VID" if total else ""
     return ""
 
@@ -764,8 +779,8 @@ def load_user_grants(uid, force_reload=False):
 
 def save_user_grants(uid, grants):
     uid = int(uid)
-    set_config(f"user_grants_{uid}", json.dumps(grants))
     with _lock:
+        set_config(f"user_grants_{uid}", json.dumps(grants))
         _grants_cache[uid] = (time.time(), dict(grants or {}))
         _stats_cache["ts"] = 0.0
 
@@ -862,6 +877,25 @@ def has_any_forward_pass(uid, now=None):
     return any(is_folder_fwd_pass_id(k) for k in active)
 
 
+def has_vip_download_access(uid, now=None):
+    """Isolated VIP / Download Videos access (never merged with Folder Passes)."""
+    if is_admin(uid):
+        return True
+    if now is None:
+        now = time.time()
+    uid = int(uid)
+    active = get_active_grants(uid, now)
+    for pid in ("ONLINE_VIP_PLAN", PREMIUM_PLAN_ID, "PREMIUM_PLAN"):
+        if pid in active:
+            return True
+    try:
+        if is_premium(uid):
+            return True
+    except Exception:
+        pass
+    return str(get_config(f"vip_viewer_{uid}") or "") == "1"
+
+
 def is_plan_active(uid, plan_id, now=None):
     if now is None:
         now = time.time()
@@ -869,21 +903,13 @@ def is_plan_active(uid, plan_id, now=None):
         return can_user_forward_folder(uid, folder_from_pass_id(plan_id), now)
     if is_folder_pass_id(plan_id):
         return has_any_folder_access(uid, folder_from_pass_id(plan_id), now)
-    active = get_active_grants(uid, now)
-    if plan_id in active:
-        return True
     if plan_id == "ONLINE_VIP_PLAN":
-        try:
-            if is_premium(uid):
-                return True
-        except Exception:
-            pass
-        if str(get_config(f"vip_viewer_{uid}") or "") == "1":
-            return True
-    return False
+        return has_vip_download_access(uid, now)
+    active = get_active_grants(uid, now)
+    return plan_id in active
 
 
-# STRICT LOCK: Non-admin users ONLY unlock folders via active grants
+# STRICT LOCK: Non-admin users ONLY unlock folders via active folder passes
 def has_any_folder_access(uid, folder, now=None):
     if is_admin(uid):
         return True
@@ -900,17 +926,7 @@ def has_any_folder_access(uid, folder, now=None):
         _folder_fwd_grant_key(resolved),
         _folder_fwd_grant_key(folder),
     }
-    if any(k in active for k in pass_keys):
-        return True
-
-    plans = load_plans()
-    for gid in active:
-        if is_premium_plan_id(gid):
-            p = plans.get(gid) or {}
-            if resolved in (p.get("folders") or []) or folder in (p.get("folders") or []):
-                return True
-
-    return False
+    return any(k in active for k in pass_keys)
 
 
 def get_user_accessible_folders(uid, now=None):
@@ -957,7 +973,8 @@ def get_video_caption_html(extra_note=""):
     return text
 
 
-def grant_folder_forward_access(uid, folder):
+def grant_folder_pass_full_access(uid, folder):
+    """Grants full forward/save pass for a single folder only (not merged into Download)."""
     uid = int(uid)
     now = time.time()
     resolved = _resolve_folder_name(folder)
@@ -966,10 +983,11 @@ def grant_folder_forward_access(uid, folder):
     set_config(f"folder_time_{uid}_{resolved}", str(now))
     set_config(_folder_fwd_key(uid, resolved), "1")
     grants = load_user_grants(uid, force_reload=True)
-    grants[make_folder_pass_id(resolved)] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0}
-    grants[_folder_fwd_grant_key(resolved)] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0, "folder": fname}
+    rec = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0, "folder": fname}
+    grants[make_folder_pass_id(resolved)] = dict(rec)
+    grants[_folder_fwd_grant_key(resolved)] = dict(rec)
     save_user_grants(uid, grants)
-    record_approval_ledger(uid, _folder_fwd_grant_key(resolved), expires_at=0, days=0)
+    record_approval_ledger(uid, make_folder_pass_id(resolved), expires_at=0, days=0)
 
 
 def grant_plan_access(uid, plan_id):
@@ -978,18 +996,9 @@ def grant_plan_access(uid, plan_id):
     price, _, _ = get_effective_plan_price(uid, plan_id)
     record_revenue_entry(uid, plan_id, price)
 
-    if is_folder_fwd_pass_id(plan_id):
-        grant_folder_forward_access(uid, folder_from_pass_id(plan_id))
-        return 0
-
-    if is_folder_pass_id(plan_id):
+    if is_folder_fwd_pass_id(plan_id) or is_folder_pass_id(plan_id):
         fname = _resolve_folder_name(folder_from_pass_id(plan_id))
-        grant_folder_access_db(uid, fname)
-        set_config(f"folder_time_{uid}_{fname}", str(now))
-        grants = load_user_grants(uid, force_reload=True)
-        grants[make_folder_pass_id(fname)] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0}
-        save_user_grants(uid, grants)
-        record_approval_ledger(uid, make_folder_pass_id(fname), expires_at=0, days=0)
+        grant_folder_pass_full_access(uid, fname)
         return 0
 
     plans = load_plans()
@@ -1003,17 +1012,6 @@ def grant_plan_access(uid, plan_id):
         add_premium(uid)
         set_config(f"vip_time_{uid}", str(now))
         set_config(f"vip_viewer_{uid}", "1")
-
-    if is_premium_plan_id(plan_id) or plan.get("is_bundle"):
-        expanded = expand_plan_targets(plan_id, plans)
-        for fname in expanded["folders"]:
-            resolved = _resolve_folder_name(fname)
-            grant_folder_access_db(uid, resolved)
-            set_config(f"folder_time_{uid}_{resolved}", str(now))
-            grants[make_folder_pass_id(resolved)] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
-            if plan.get("includes_forward", True):
-                set_config(_folder_fwd_key(uid, resolved), "1")
-                grants[_folder_fwd_grant_key(resolved)] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
 
     save_user_grants(uid, grants)
     record_approval_ledger(uid, plan_id, expires_at=expires_at, days=days)
@@ -1068,25 +1066,16 @@ def revoke_plan_access(uid, plan_id="ALL"):
         _clear_pending_state(uid)
         return
 
-    if is_folder_fwd_pass_id(plan_id):
+    if is_folder_fwd_pass_id(plan_id) or is_folder_pass_id(plan_id):
         resolved = _resolve_folder_name(folder_from_pass_id(plan_id))
+        revoke_folder_access_db(uid, resolved)
+        set_config(f"folder_time_{uid}_{resolved}", "None")
         set_config(_folder_fwd_key(uid, resolved), "0")
-        gkey = _folder_fwd_grant_key(resolved)
-        if gkey in grants:
-            grants[gkey]["expires_at"] = now
-            grants[gkey]["expired_at"] = now
-            save_user_grants(uid, grants)
-        return
-
-    if is_folder_pass_id(plan_id):
-        fname = _resolve_folder_name(folder_from_pass_id(plan_id))
-        revoke_folder_access_db(uid, fname)
-        set_config(f"folder_time_{uid}_{fname}", "None")
-        set_config(_folder_fwd_key(uid, fname), "0")
-        if plan_id in grants:
-            grants[plan_id]["expires_at"] = now
-            grants[plan_id]["expired_at"] = now
-            save_user_grants(uid, grants)
+        for k in (make_folder_pass_id(resolved), _folder_fwd_grant_key(resolved), plan_id):
+            if k in grants:
+                grants[k]["expires_at"] = now
+                grants[k]["expired_at"] = now
+        save_user_grants(uid, grants)
         return
 
     if plan_id in grants:
@@ -1103,6 +1092,12 @@ def has_pending_request(uid):
     return _has_real_pending_request(uid)
 
 
+def _primary_admin_id():
+    if not ADMIN_ID:
+        return None
+    return str(ADMIN_ID).split(",")[0].strip()
+
+
 def _build_admin_payment_kb(uid, pid):
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -1115,13 +1110,14 @@ def _build_admin_payment_kb(uid, pid):
 
 
 def notify_admin_payment_request(uid, pid, file_id):
-    if not ADMIN_ID:
+    target_admin = _primary_admin_id()
+    if not target_admin:
         return
     price, _, _ = get_effective_plan_price(uid, pid)
     pname = get_plan_display_name(pid)
     try:
         bot.send_photo(
-            ADMIN_ID,
+            target_admin,
             file_id,
             caption=(
                 f"<b>📩 NEW PAYMENT SCREENSHOT</b>\n"
@@ -1445,14 +1441,12 @@ def get_user_display_label(uid):
 def get_plan_display_name(pid, plans=None):
     if plans is None:
         plans = load_plans()
-    if is_folder_fwd_pass_id(pid):
-        return f"{folder_from_pass_id(pid)} Share Pass"
-    if is_folder_pass_id(pid):
+    if is_folder_fwd_pass_id(pid) or is_folder_pass_id(pid):
         return f"{folder_from_pass_id(pid)} Pass"
     if is_premium_plan_id(pid):
         return (plans.get(pid, {}).get("name") or DEFAULT_PREMIUM_NAME).strip()
     if pid in {"ONLINE_VIP_PLAN", "ONLINE_MAIN_VIP", "VIP"}:
-        return (plans.get("ONLINE_VIP_PLAN", {}).get("name") or get_config("vip_plan_name") or DEFAULT_VIP_NAME).strip()
+        return DEFAULT_VIP_NAME
     return (plans.get(pid, {}).get("name") or pid).strip()
 
 
@@ -1554,22 +1548,7 @@ def _collect_user_access_signals(uid, now, folders):
         if _grant_is_active(info, now):
             active_keys.add(str(k))
 
-    is_vip_29 = False
-    try:
-        if is_premium(uid):
-            is_vip_29 = True
-    except Exception:
-        pass
-    if not is_vip_29:
-        vt = str(get_config(f"vip_time_{uid}") or "").strip().lower()
-        if vt and vt not in {"none", "null", "0", "false", "n/a"}:
-            is_vip_29 = True
-    if not is_vip_29 and str(get_config(f"vip_viewer_{uid}") or "") == "1":
-        is_vip_29 = True
-    if not is_vip_29:
-        norm_keys = {_normalize_key(k) for k in active_keys}
-        if norm_keys & {_normalize_key(x) for x in VIP_ALIAS_KEYS}:
-            is_vip_29 = True
+    is_vip_29 = has_vip_download_access(uid, now)
 
     fp_folders = set()
     for k in list(active_keys):
@@ -1752,7 +1731,7 @@ def _build_user_stats_home(force_reload=False):
         f"• Buy Kiye (Buyers): <b>{len(buyers)}</b>" if ready else "• Buy Kiye (Buyers): <i>syncing...</i>",
         f"• Nahi Liye (Non-Buyers): <b>{len(non_buyers)}</b>" if ready else "• Nahi Liye (Non-Buyers): <i>syncing...</i>",
         f"• Active Plan Assignments: <b>{snap.get('total_active_plans', 0)}</b> | Total Approved Logs: <b>{snap.get('total_approvals_logged', 0)}</b>",
-        f"• Main VIP Users: <b>{len(vip_users)}</b>",
+        f"• {html.escape(DEFAULT_VIP_NAME)} Users: <b>{len(vip_users)}</b>",
         f"• Folder Pass Users: <b>{len(fp_users)}</b>{fp_detail}{date_detail}",
         f"• Expiring Soon: <b>{len(expiring)}</b>",
         f"• Total Income / Revenue: <b>₹{revenue:,.0f}</b>",
@@ -1763,7 +1742,7 @@ def _build_user_stats_home(force_reload=False):
         telebot.types.InlineKeyboardButton(f"✅ BUY KIYE ({len(buyers)})", callback_data=f"adm_st_list_{_short_key(_stats_bucket_keys, 'BUYERS')}_0"),
         telebot.types.InlineKeyboardButton(f"❌ NAHI LIYE ({len(non_buyers)})", callback_data=f"adm_st_list_{_short_key(_stats_bucket_keys, 'NON_BUYERS')}_0"),
         telebot.types.InlineKeyboardButton(f"📂 FOLDER PASS ({len(fp_users)})", callback_data=f"adm_st_list_{_short_key(_stats_bucket_keys, 'FP')}_0"),
-        telebot.types.InlineKeyboardButton(f"👑 MAIN VIP ({len(vip_users)})", callback_data=f"adm_st_list_{_short_key(_stats_bucket_keys, 'VIP')}_0"),
+        telebot.types.InlineKeyboardButton(f"👑 {DEFAULT_VIP_NAME.upper()} ({len(vip_users)})", callback_data=f"adm_st_list_{_short_key(_stats_bucket_keys, 'VIP')}_0"),
         telebot.types.InlineKeyboardButton(f"⏳ EXPIRING ({len(expiring)})", callback_data=f"adm_st_list_{_short_key(_stats_bucket_keys, 'EXPIRING')}_0"),
     )
     kb.row(
@@ -1785,7 +1764,7 @@ def _build_stats_user_page(bucket, page=0, force_reload=False):
         "BUYERS": ("✅ BUYERS", snap["buyers"]),
         "NON_BUYERS": ("❌ NON-BUYERS", snap["non_buyers"]),
         "EXPIRING": ("⏳ EXPIRING SOON", snap["expiring_users"]),
-        "VIP": ("👑 MAIN VIP", snap["vip_users"]),
+        "VIP": (f"👑 {DEFAULT_VIP_NAME.upper()}", snap["vip_users"]),
         "FP": ("📂 FOLDER PASSES", snap["folder_pass_users"]),
     }
     title, uid_list = mapping.get(bucket, ("👥 ALL USERS", snap["all_users"]))
@@ -2035,7 +2014,7 @@ def _build_plan_detail_panel(pid):
         return "<b>❌ PLAN NOT FOUND</b>", telebot.types.InlineKeyboardMarkup().add(
             telebot.types.InlineKeyboardButton("📦 BACK", callback_data="adm_plans_menu")
         )
-    pname = DEFAULT_PREMIUM_NAME if is_premium_plan_id(pid) else str(p.get("name") or pid)
+    pname = DEFAULT_PREMIUM_NAME if is_premium_plan_id(pid) else (DEFAULT_VIP_NAME if pid == "ONLINE_VIP_PLAN" else str(p.get("name") or pid))
     price = str(p.get("price") or "0")
     days = int(p.get("days") or 0)
     vids_cnt = len(p.get("videos") or [])
@@ -2128,35 +2107,15 @@ def go_home_cb(call):
     send_start_response(chat_id, uid=uid)
 
 
-# ================= DOWNLOAD (NEW FEATURE • 10/BATCH) =================
-def _build_unlocked_files_markup(uid):
-    unlocked_folders = get_user_accessible_folders(uid)
-    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-    for f in unlocked_folders:
-        idx = _folder_index(f)
-        vid_count = len(get_cached_folder_videos(f))
-        cb_data = f"fp_fetch_{idx}" if idx >= 0 else "fp_menu"
-        kb.add(
-            telebot.types.InlineKeyboardButton(
-                f"📂 {f} ({vid_count} Vids)",
-                callback_data=cb_data,
-            )
-        )
-    if not unlocked_folders:
-        kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="dl_i_have_paid"))
-    kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-    return kb, len(unlocked_folders)
-
-
-def _send_watch_only_batch(chat_id, uid, folder, offset=0):
-    folder = _resolve_folder_name(folder)
-    if not has_any_folder_access(uid, folder):
-        bot.send_message(chat_id, "<b>🔒 FOLDER LOCKED — Pehle pass lein.</b>", parse_mode="HTML")
+# ================= DOWNLOAD VIDEOS (MAIN VIP ONLY • 10/BATCH • PROTECTED) =================
+def _send_vip_download_batch(chat_id, uid, offset=0):
+    if not has_vip_download_access(uid):
+        bot.send_message(chat_id, f"<b>🔒 {DEFAULT_VIP_NAME} access nahi hai. Payment screenshot bhejein.</b>", parse_mode="HTML")
         return
-    vids = get_cached_folder_videos(folder)
+    vids = collect_vip_download_videos()
     total = len(vids)
     if total == 0:
-        bot.send_message(chat_id, f"<b>📂 {html.escape(folder)} me abhi koi video nahi hai.</b>", parse_mode="HTML")
+        bot.send_message(chat_id, "<b>📂 Download list me abhi koi video nahi hai.</b>", parse_mode="HTML")
         return
 
     start = max(0, int(offset))
@@ -2165,7 +2124,7 @@ def _send_watch_only_batch(chat_id, uid, folder, offset=0):
     batch = vids[start : start + DL_BATCH_SIZE]
     next_offset = start + len(batch)
 
-    cap = get_video_caption_html(folder)
+    cap = get_video_caption_html(DEFAULT_VIP_NAME)
     sent_ids = []
     for v in batch:
         fid = v["file_id"] if isinstance(v, dict) else v
@@ -2173,29 +2132,28 @@ def _send_watch_only_batch(chat_id, uid, folder, offset=0):
             m = bot.send_video(chat_id, fid, caption=cap, parse_mode="HTML", protect_content=True)
             sent_ids.append(m.message_id)
             sent_videos.setdefault(uid, []).append(fid)
+            sent_videos[uid] = sent_videos[uid][-500:]
         except Exception:
             pass
     if sent_ids:
         set_expiry(uid, sent_ids, chat_id, time.time() + 1500)
 
-    user_dl_offset[(chat_id, uid, folder)] = next_offset
-    idx = _folder_index(folder)
+    user_dl_offset[(chat_id, uid, "MAIN_VIP")] = next_offset
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     if next_offset < total:
         rem = total - next_offset
         kb.add(
             telebot.types.InlineKeyboardButton(
                 f"⏭️ NEXT {min(DL_BATCH_SIZE, rem)} ({next_offset}/{total})",
-                callback_data=f"dl_next_{idx}_{next_offset}",
+                callback_data=f"vip_dl_next_{next_offset}",
             )
         )
-    kb.add(telebot.types.InlineKeyboardButton("📥 DOWNLOAD", callback_data="quick_download"))
     kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
     _clear_user_files_end_bar(chat_id, uid)
     end_msg = bot.send_message(
         chat_id,
-        f"<b>📂 {html.escape(folder)} — {start + 1} to {start + len(batch)} / {total} videos</b>",
+        f"<b>📥 {html.escape(DEFAULT_VIP_NAME)} — {start + 1} to {start + len(batch)} / {total} videos</b>",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -2204,7 +2162,6 @@ def _send_watch_only_batch(chat_id, uid, folder, offset=0):
 
 @bot.callback_query_handler(func=lambda c: c.data == "quick_download")
 def quick_download_cb(call):
-    safe_answer_cb(call)
     uid = call.from_user.id
     track_user(uid, call.from_user)
     msg = call.message
@@ -2212,23 +2169,26 @@ def quick_download_cb(call):
     _clear_user_demo_and_qr(chat_id, uid)
     _clear_user_files_end_bar(chat_id, uid)
     _clear_user_start_messages(chat_id, uid, keep_msg_id=msg.message_id)
-    kb, count = _build_unlocked_files_markup(uid)
-    if count:
-        text = "<b>📥 DOWNLOAD</b>\n<b>Koi folder chunein — 10 videos aayengi, baaki ke liye NEXT dabayein.</b>"
-    else:
-        user_dl_awaiting_ss.add((chat_id, uid))
-        user_pending_folder[uid] = "ONLINE_VIP_PLAN"
-        set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
-        kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-        kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="dl_i_have_paid"))
-        kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-        text = (
-            "<b>📥 DOWNLOAD VIDEOS</b>\n"
-            "<b>Dusre bot se aaye ho to payment ka screenshot bhejein.</b>\n"
-            "<b>Pehle 💳 I HAVE PAID dabayein, phir screenshot bhejein.</b>"
-        )
     _delete_ids_quietly(chat_id, [msg.message_id])
-    m = bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
+
+    if has_vip_download_access(uid):
+        safe_answer_cb(call)
+        _send_vip_download_batch(chat_id, uid, offset=0)
+        return
+
+    safe_answer_cb(call, f"🔒 {DEFAULT_VIP_NAME} access nahi hai! Screenshot bhejein.", alert=True)
+    user_pending_folder[uid] = "ONLINE_VIP_PLAN"
+    set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="dl_i_have_paid"))
+    kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+    m = bot.send_message(
+        chat_id,
+        f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} DOWNLOAD ACCESS NAHI HAI</b>\n"
+        "<b>Payment screenshot bhejein (I Have Paid dabayein ya direct photo bhejein). Admin approve karte hi files yahin aayengi.</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
     user_files_end_msg_id[(chat_id, uid)] = m.message_id
 
 
@@ -2240,28 +2200,22 @@ def dl_i_have_paid_cb(call):
     if _has_real_pending_request(uid):
         bot.send_message(chat_id, "<b>⏳ AAPKA SCREENSHOT PEHLE SE REVIEW ME HAI. DUBARA NA BHEJEIN.</b>", parse_mode="HTML")
         return
-    user_dl_awaiting_ss.add((chat_id, uid))
     user_pending_folder[uid] = "ONLINE_VIP_PLAN"
     set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
     bot.send_message(
         chat_id,
-        "<b>📸 Dusre bot se aaye hain to abhi payment ka screenshot bhejein.</b>",
+        f"<b>📸 {html.escape(DEFAULT_VIP_NAME)} ke liye abhi payment ka screenshot bhejein.</b>",
         parse_mode="HTML",
     )
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("dl_next_"))
-def dl_next_cb(call):
+@bot.callback_query_handler(func=lambda c: c.data.startswith("vip_dl_next_"))
+def vip_dl_next_cb(call):
     uid = call.from_user.id
-    rest = call.data.replace("dl_next_", "", 1)
-    idx_s, off_s = rest.rsplit("_", 1)
-    folder = _folder_by_index(idx_s)
-    if not folder or not has_any_folder_access(uid, folder):
-        safe_answer_cb(call, "Folder locked!", alert=True)
-        return
+    off_s = call.data.replace("vip_dl_next_", "", 1)
     offset = int(off_s) if off_s.isdigit() else 0
     safe_answer_cb(call, "Sending next 10...")
-    _send_watch_only_batch(call.message.chat.id, uid, folder, offset=offset)
+    _send_vip_download_batch(call.message.chat.id, uid, offset=offset)
 
 
 # ================= PLANS: DEMOS PEHLE -> QR -> BUTTONS NICHE =================
@@ -2279,7 +2233,11 @@ def plans_menu_cb(call):
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     sorted_plans = get_sorted_configured_plans(plans)
     for pid, p in sorted_plans:
-        pname = (DEFAULT_PREMIUM_NAME if is_premium_plan_id(pid) else (p.get("name") or pid)).upper()
+        pname = (
+            DEFAULT_PREMIUM_NAME
+            if is_premium_plan_id(pid)
+            else (DEFAULT_VIP_NAME if pid == "ONLINE_VIP_PLAN" else (p.get("name") or pid))
+        ).upper()
         price, _, _ = get_effective_plan_price(uid, pid, p)
         days = int(p.get("days") or 0)
         validity = "LIFETIME" if days <= 0 else f"{days}D"
@@ -2301,6 +2259,8 @@ def _build_qr_payload(uid, pid, plan=None):
         title = f"FOLDER PASS: {folder_from_pass_id(pid)}"
     elif is_premium_plan_id(pid):
         title = DEFAULT_PREMIUM_NAME.upper()
+    elif pid == "ONLINE_VIP_PLAN":
+        title = DEFAULT_VIP_NAME.upper()
     else:
         title = ((plan or {}).get("name") or pid).upper()
 
@@ -2308,7 +2268,7 @@ def _build_qr_payload(uid, pid, plan=None):
     if is_premium_plan_id(pid):
         extra_line = (
             f"\n<b>🎁 INCLUDED:</b> {html.escape(_premium_summary_text(plan or {}))}"
-            "\n<b>ℹ️ Note:</b> Main VIP isme shamil nahi hai (alag plan hai)."
+            f"\n<b>ℹ️ Note:</b> {html.escape(DEFAULT_VIP_NAME)} isme shamil nahi hai (alag plan hai)."
         )
 
     upi_url = f"upi://pay?pa={upi_id}&pn=Premium&am={price}&cu=INR"
@@ -2338,7 +2298,11 @@ def _build_vip_and_extra_markup(uid, pid, demos, next_idx=0, demo_opened=False, 
     for other_pid, pdata in get_sorted_configured_plans(plans):
         if other_pid == pid:
             continue
-        pname = (DEFAULT_PREMIUM_NAME if is_premium_plan_id(other_pid) else (pdata.get("name") or other_pid)).upper()
+        pname = (
+            DEFAULT_PREMIUM_NAME
+            if is_premium_plan_id(other_pid)
+            else (DEFAULT_VIP_NAME if other_pid == "ONLINE_VIP_PLAN" else (pdata.get("name") or other_pid))
+        ).upper()
         price, _, _ = get_effective_plan_price(uid, other_pid, pdata)
         icon = "💎" if is_premium_plan_id(other_pid) else ("👑" if other_pid == "ONLINE_VIP_PLAN" else "📦")
         kb.add(telebot.types.InlineKeyboardButton(f"{icon} {pname} • ₹{price}", callback_data=f"buy_plan_{other_pid}"))
@@ -2441,7 +2405,60 @@ def paid_plan_cb(call):
     )
 
 
-# ================= FRESH FOLDER PASSES (STRICT LOCKED BY DEFAULT) =================
+# ================= FOLDER PASSES (ISOLATED • DIRECT QR • SAVE/FORWARD) =================
+def _send_folder_pass_batch(chat_id, uid, folder, offset=0):
+    folder = _resolve_folder_name(folder)
+    if not has_any_folder_access(uid, folder):
+        bot.send_message(chat_id, "<b>🔒 Folder locked hai. Pehle pass lein.</b>", parse_mode="HTML")
+        return
+    vids = get_cached_folder_videos(folder)
+    total = len(vids)
+    if total == 0:
+        bot.send_message(chat_id, f"<b>📂 {html.escape(folder)} me abhi koi video nahi hai.</b>", parse_mode="HTML")
+        return
+
+    start = max(0, int(offset))
+    if start >= total:
+        start = 0
+    batch = vids[start : start + DL_BATCH_SIZE]
+    next_offset = start + len(batch)
+
+    cap = get_video_caption_html(f"{folder} (Forward & Save Enabled)")
+    sent_ids = []
+    for v in batch:
+        fid = v["file_id"] if isinstance(v, dict) else v
+        try:
+            m = bot.send_video(chat_id, fid, caption=cap, parse_mode="HTML", protect_content=False)
+            sent_ids.append(m.message_id)
+        except Exception:
+            pass
+    if sent_ids:
+        set_expiry(uid, sent_ids, chat_id, time.time() + 1500)
+
+    user_folder_offset[(chat_id, uid, folder)] = next_offset
+    idx = _folder_index(folder)
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    if next_offset < total:
+        rem = total - next_offset
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"⏭️ NEXT {min(DL_BATCH_SIZE, rem)} ({next_offset}/{total})",
+                callback_data=f"fp_next_{idx}_{next_offset}",
+            )
+        )
+    kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="fp_menu"))
+    kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+
+    _clear_user_files_end_bar(chat_id, uid)
+    end_msg = bot.send_message(
+        chat_id,
+        f"<b>📂 {html.escape(folder)} — {start + 1} to {start + len(batch)} / {total} videos</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
+
+
 @bot.callback_query_handler(func=lambda c: c.data == "fp_menu")
 def fp_menu_cb(call):
     folders = get_cached_folders()
@@ -2460,7 +2477,7 @@ def fp_menu_cb(call):
     text = (
         f"<b>{html.escape(pass_instruction)}</b>"
         if pass_instruction
-        else "<b>📁 FOLDER PASSES</b>\n\n<i>Sabhi folders default 🔒 Locked hain. Lene ke baad unlock honge.</i>"
+        else "<b>📁 FOLDER PASSES</b>\n\n<i>Kisi bhi folder par click karein — locked ho to direct QR aayega, unlocked ho to save/forward videos.</i>"
     )
 
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
@@ -2468,7 +2485,7 @@ def fp_menu_cb(call):
         price = get_folder_pass_price(f, "49")
         v_count = len(get_cached_folder_videos(f))
         unlocked = has_any_folder_access(uid, f)
-        badge = "✅ Unlocked" if unlocked else f"🔒 Locked • ₹{price}"
+        badge = "✅ Unlocked (Save/Fwd)" if unlocked else f"🔒 Locked • ₹{price}"
         kb.add(
             telebot.types.InlineKeyboardButton(
                 f"📂 {f} ({v_count} Vids) — {badge}",
@@ -2481,29 +2498,19 @@ def fp_menu_cb(call):
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("fp_open_"))
 def fp_open_cb(call):
-    safe_answer_cb(call)
     uid = call.from_user.id
     idx_s = call.data.replace("fp_open_", "", 1).strip()
     folder = _folder_by_index(idx_s)
     if not folder:
+        safe_answer_cb(call, "Folder not found", alert=True)
         return
-    idx = int(idx_s)
-    price = get_folder_pass_price(folder, "49")
-    vids_count = len(get_cached_folder_videos(folder))
-    unlocked = has_any_folder_access(uid, folder)
-
-    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-    if unlocked:
-        kb.add(telebot.types.InlineKeyboardButton(f"📥 Watch / Fetch {folder}", callback_data=f"fp_fetch_{idx}"))
-        status_info = f"✅ <b>Unlocked</b>\n🎬 <b>Videos:</b> <code>{vids_count}</code>"
-    else:
-        kb.add(telebot.types.InlineKeyboardButton(f"💳 Buy Folder Pass (₹{price})", callback_data=f"fp_buy_{idx}"))
-        status_info = f"🔒 <b>Locked</b>\n💰 <b>Pass Price:</b> ₹{html.escape(str(price))}\n🎬 <b>Videos:</b> <code>{vids_count}</code>"
-    kb.add(telebot.types.InlineKeyboardButton("🔙 Back to Folder Passes", callback_data="fp_menu"))
-    kb.add(telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"))
-
-    text = f"<b>📂 FOLDER:</b> <code>{html.escape(folder)}</code>\n\n{status_info}"
-    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+    if has_any_folder_access(uid, folder):
+        safe_answer_cb(call, f"Sending {folder}...")
+        _send_folder_pass_batch(call.message.chat.id, uid, folder, offset=0)
+        return
+    # Direct QR payment flow (no extra intermediate button hop)
+    call.data = f"fp_buy_{idx_s}"
+    fp_buy_cb(call)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("fp_buy_"))
@@ -2528,10 +2535,11 @@ def fp_buy_cb(call):
     upi_url = f"upi://pay?pa={upi_id}&pn=Premium&am={price}&cu=INR"
     qr_api = f"https://api.qrserver.com/v1/create-qr-code/?size=250x250&margin=10&bgcolor=ffffff&color=000000&data={urllib.parse.quote(upi_url)}"
     caption = (
-        f"<b>📂 BUY FOLDER PASS:</b> <code>{html.escape(folder)}</code>\n"
+        f"<b>📂 FOLDER PASS:</b> <code>{html.escape(folder)}</code>\n"
         f"<b>💰 Amount:</b> ₹{html.escape(str(price))}\n"
-        f"<b>📌 UPI ID:</b> <code>{html.escape(upi_id)}</code>\n\n"
-        "👉 Payment ke baad <b>💳 I Have Paid</b> dabayein aur Screenshot bhej dein."
+        f"<b>📌 UPI ID:</b> <code>{html.escape(upi_id)}</code>\n"
+        "<b>✅ Approve ke baad Forward & Gallery Save open hoga.</b>\n\n"
+        "👉 Payment ke baad <b>💳 I Have Paid</b> dabayein ya direct Screenshot bhej dein."
     )
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     kb.add(
@@ -2571,6 +2579,20 @@ def fp_paid_cb(call):
     )
 
 
+@bot.callback_query_handler(func=lambda c: c.data.startswith("fp_next_"))
+def fp_next_cb(call):
+    uid = call.from_user.id
+    rest = call.data.replace("fp_next_", "", 1)
+    idx_s, off_s = rest.rsplit("_", 1)
+    folder = _folder_by_index(idx_s)
+    if not folder or not has_any_folder_access(uid, folder):
+        safe_answer_cb(call, "🔒 Folder locked! Pehle pass lein.", alert=True)
+        return
+    offset = int(off_s) if off_s.isdigit() else 0
+    safe_answer_cb(call, "Sending next 10...")
+    _send_folder_pass_batch(call.message.chat.id, uid, folder, offset=offset)
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("fp_fetch_"))
 def fp_fetch_cb(call):
     uid = call.from_user.id
@@ -2580,7 +2602,7 @@ def fp_fetch_cb(call):
         safe_answer_cb(call, "🔒 Folder locked! Pehle pass lein.", alert=True)
         return
     safe_answer_cb(call, f"Sending {folder}...")
-    _send_watch_only_batch(call.message.chat.id, uid, folder, offset=0)
+    _send_folder_pass_batch(call.message.chat.id, uid, folder, offset=0)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("buy_fwd_"))
@@ -2603,12 +2625,12 @@ def _approve_user_plan(uid, pid):
         fname = _resolve_folder_name(folder_from_pass_id(pid))
         idx = _folder_index(fname)
         if idx >= 0:
-            kb.add(telebot.types.InlineKeyboardButton(f"📂 Open Folder {fname}", callback_data=f"fp_open_{idx}"))
+            kb.add(telebot.types.InlineKeyboardButton(f"📂 Open {fname} (Save/Fwd)", callback_data=f"fp_fetch_{idx}"))
         kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="fp_menu"))
-        note = "<b>Aap niche button se Folder Passes open karke videos dekh sakte hain!</b>"
+        note = "<b>Sirf isi folder ka Forward & Gallery Save pass unlock hua hai!</b>"
     else:
-        kb.add(telebot.types.InlineKeyboardButton("📥 DOWNLOAD", callback_data="quick_download"))
-        note = "<b>📥 DOWNLOAD button dabayein.</b>"
+        kb.add(telebot.types.InlineKeyboardButton("📥 DOWNLOAD VIDEOS", callback_data="quick_download"))
+        note = "<b>📥 DOWNLOAD VIDEOS button dabayein.</b>"
 
     try:
         bot.send_message(
@@ -2991,7 +3013,7 @@ def adm_plans_menu_cb(call):
     plans = load_plans()
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     for pid, p in plans.items():
-        pname = DEFAULT_PREMIUM_NAME if is_premium_plan_id(pid) else (p.get("name") or pid)
+        pname = DEFAULT_PREMIUM_NAME if is_premium_plan_id(pid) else (DEFAULT_VIP_NAME if pid == "ONLINE_VIP_PLAN" else (p.get("name") or pid))
         kb.add(telebot.types.InlineKeyboardButton(f"📦 {pname} • ₹{p.get('price') or '0'}", callback_data=f"adm_p_open_{pid}"))
     kb.add(telebot.types.InlineKeyboardButton("➕ CREATE NEW PLAN", callback_data="adm_p_create"))
     kb.add(telebot.types.InlineKeyboardButton("🛠 BACK TO PANEL", callback_data="adm_panel_home"))
@@ -3190,6 +3212,9 @@ def adm_approve_cb(call):
     if not is_admin(call.from_user.id):
         return
     uid_s, pid = call.data.replace("adm_app_", "", 1).split("_", 1)
+    if not uid_s.isdigit():
+        safe_answer_cb(call, "Invalid user ID", alert=True)
+        return
     uid = int(uid_s)
     _approve_user_plan(uid, pid)
     safe_answer_cb(call, f"Approved {uid}")
@@ -3201,6 +3226,9 @@ def adm_reject_cb(call):
         return
     payload = call.data.replace("adm_rej_", "", 1)
     uid_s, _ = payload.split("_", 1) if "_" in payload else (payload, "")
+    if not uid_s.isdigit():
+        safe_answer_cb(call, "Invalid user ID", alert=True)
+        return
     _reject_user_request(int(uid_s))
     safe_answer_cb(call, f"Rejected {uid_s}")
 
@@ -3210,6 +3238,9 @@ def adm_revoke_cb(call):
     if not is_admin(call.from_user.id):
         return
     uid_s, pid = call.data.replace("adm_rev_", "", 1).split("_", 1)
+    if not uid_s.isdigit():
+        safe_answer_cb(call, "Invalid user ID", alert=True)
+        return
     uid = int(uid_s)
     revoke_plan_access(uid, pid)
     invalidate_user_grants_cache(uid)
@@ -3248,9 +3279,12 @@ def adm_stats_list_cb(call):
 def adm_user_detail_cb(call):
     if not is_admin(call.from_user.id):
         return
-    uid = int(call.data.replace("adm_ud_", "", 1).strip())
+    uid_s = call.data.replace("adm_ud_", "", 1).strip()
+    if not uid_s.isdigit():
+        safe_answer_cb(call, "Invalid user ID", alert=True)
+        return
     safe_answer_cb(call)
-    text, kb = _build_user_detail_card(uid)
+    text, kb = _build_user_detail_card(int(uid_s))
     _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
 
 
@@ -3270,6 +3304,7 @@ def auto_save_channel(msg):
     if msg.video.file_id not in vids:
         vids.append(msg.video.file_id)
         vip["videos"] = vids
+        vip["name"] = DEFAULT_VIP_NAME
         save_plans(plans)
 
 
@@ -3328,6 +3363,7 @@ def handle_media(msg):
             if msg.video.file_id not in vids:
                 vids.append(msg.video.file_id)
                 save_plans(plans)
+            clear_admin_state(uid)
             bot.reply_to(msg, f"<b>✅ VIDEO ADDED TO {html.escape(pid)}</b>", parse_mode="HTML")
             return
 
@@ -3408,6 +3444,8 @@ def admin_state_text_handler(msg):
             clear_admin_state(admin_id)
             text, kb = _build_plan_detail_panel(pid)
             bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
+        else:
+            bot.reply_to(msg, "<b>❌ Format galat hai. Use:</b> <code>ID|Name|Price|Days</code>", parse_mode="HTML")
     elif mode == "adm_plan_price":
         pid = state.get("plan_id")
         plans = load_plans()
@@ -3451,7 +3489,7 @@ def admin_state_text_handler(msg):
     elif mode == "adm_plan_rename":
         pid = state.get("plan_id")
         plans = load_plans()
-        plans.setdefault(pid, {})["name"] = raw
+        plans.setdefault(pid, {})["name"] = DEFAULT_VIP_NAME if pid == "ONLINE_VIP_PLAN" else raw
         save_plans(plans)
         clear_admin_state(admin_id)
         text, kb = _build_plan_detail_panel(pid)
@@ -3478,18 +3516,20 @@ def admin_state_text_handler(msg):
 def reply_download_btn(msg):
     uid = msg.from_user.id
     track_user(uid, msg.from_user)
-    unlocked = get_user_accessible_folders(uid)
-    if not unlocked:
-        kb_empty = telebot.types.InlineKeyboardMarkup(row_width=1)
-        kb_empty.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="dl_i_have_paid"))
-        kb_empty.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-        bot.send_message(msg.chat.id, "<b>❌ KOI FOLDER PASS UNLOCK NAHI HAI.</b>", reply_markup=kb_empty, parse_mode="HTML")
+    if has_vip_download_access(uid):
+        _send_vip_download_batch(msg.chat.id, uid, offset=0)
         return
-    kb_reply = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True)
-    for f in unlocked:
-        kb_reply.add(f"📂 {f}")
-    kb_reply.add("🏠 Menu")
-    bot.send_message(msg.chat.id, "<b>📥 YOUR UNLOCKED FOLDERS:</b>", reply_markup=kb_reply, parse_mode="HTML")
+    user_pending_folder[uid] = "ONLINE_VIP_PLAN"
+    set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
+    kb_empty = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb_empty.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="dl_i_have_paid"))
+    kb_empty.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+    bot.send_message(
+        msg.chat.id,
+        f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} DOWNLOAD ACCESS NAHI HAI. Screenshot bhejein.</b>",
+        reply_markup=kb_empty,
+        parse_mode="HTML",
+    )
 
 
 @bot.message_handler(func=lambda m: m.text == "🏠 Menu")
@@ -3507,7 +3547,7 @@ def reply_open_folder(msg):
     if not has_any_folder_access(uid, folder):
         bot.send_message(msg.chat.id, "<b>🔒 FOLDER LOCKED — FOLDER PASS LEIN.</b>", parse_mode="HTML")
         return
-    _send_watch_only_batch(msg.chat.id, uid, folder, offset=0)
+    _send_folder_pass_batch(msg.chat.id, uid, folder, offset=0)
 
 
 print("Bot Running...")
