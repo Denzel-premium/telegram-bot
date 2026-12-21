@@ -12,6 +12,8 @@ from db import *
 bot = telebot.TeleBot(TOKEN)
 
 # ================= STORAGE =================
+temp_access = {}
+sent_videos = {}
 current_folder = {}
 admin_states = {}
 user_pending_folder = {}
@@ -117,6 +119,10 @@ def get_own_plan_demos(plan_id, plans=None):
         if d.get("file_id") or (d.get("text") or "").strip():
             out.append(d)
     return out
+
+
+def has_own_plan_demo(plan_id, plans=None):
+    return len(get_own_plan_demos(plan_id, plans)) > 0
 
 
 def is_plan_configured(pid, pdata):
@@ -386,6 +392,13 @@ def notify_admin_payment_request(uid, pid, file_id):
         print("Admin notify error:", e)
 
 
+def safe_answer_cb(call, text=None, alert=False):
+    try:
+        bot.answer_callback_query(call.id, text=text, show_alert=alert)
+    except Exception as e:
+        print("answer_callback_query error:", e)
+
+
 # ================= STARTUP FIXERS & EXPIRY WORKER =================
 def auto_fix_old_users_timestamp():
     try:
@@ -442,9 +455,10 @@ def expiry_worker():
                                 f"\n<b>🎁 RENEWAL OFFER: {rdays} DIN KE ANDAR ₹{html.escape(rprice)} "
                                 f"(BAAD ME ₹{html.escape(str(p.get('price', '29')))})</b>"
                             )
-                        msg += f"\n<b>RENEW:</b> <code>/buy {html.escape(pid)}</code>"
+                        kb = telebot.types.InlineKeyboardMarkup()
+                        kb.add(telebot.types.InlineKeyboardButton(f"🔄 RENEW {pname}", callback_data=f"buy_plan_{pid}"))
                         try:
-                            bot.send_message(uid, msg, parse_mode="HTML")
+                            bot.send_message(uid, msg, reply_markup=kb, parse_mode="HTML")
                         except Exception:
                             pass
                 if changed:
@@ -492,146 +506,53 @@ def get_user_category(uid, folders=None):
     return "none", "NO PLAN"
 
 
-def build_user_reply_kb():
-    kb = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.row("📥 Download", "📦 Plans")
-    kb.row("📂 Folders", "💳 Paid")
-    return kb
-
-
-# ================= USER COMMANDS =================
-@bot.message_handler(commands=["start"])
-def start_cmd(msg):
-    track_user(msg.from_user.id)
+# ================= USER INLINE MENU & START =================
+def build_main_menu():
     text = get_config("start_text") or "Welcome"
-    start_image = get_config("start_image")
-    kb = build_user_reply_kb()
-
-    info = (
-        f"<b>{html.escape(text)}</b>\n\n"
-        "<b>COMMANDS:</b>\n"
-        "• <code>/plans</code> — All plans & bundles\n"
-        "• <code>/buy PLAN_ID</code> — UPI QR & payment details\n"
-        "• <code>/demo PLAN_ID</code> — Plan demo\n"
-        "• Screenshot photo bhejein — Direct admin review"
+    inline = telebot.types.InlineKeyboardMarkup(row_width=1)
+    inline.add(
+        telebot.types.InlineKeyboardButton("📥 DOWNLOAD VIDEOS", callback_data="quick_download"),
+        telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"),
+        telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"),
     )
+    return f"<b>{html.escape(text)}</b>", inline
+
+
+@bot.message_handler(commands=["start"])
+def start(msg):
+    track_user(msg.from_user.id)
+    text, inline = build_main_menu()
+    start_image = get_config("start_image")
+    kb = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.add("📥 Download")
     if start_image:
         try:
-            bot.send_photo(msg.chat.id, start_image, caption=info, reply_markup=kb, parse_mode="HTML")
-            return
+            bot.send_photo(msg.chat.id, photo=start_image, caption=text, reply_markup=kb, parse_mode="HTML")
         except Exception:
-            pass
-    bot.send_message(msg.chat.id, info, reply_markup=kb, parse_mode="HTML")
+            bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
+    else:
+        bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
+    bot.send_message(msg.chat.id, "<b>SELECT OPTION BELOW:</b>", reply_markup=inline, parse_mode="HTML")
 
 
-@bot.message_handler(commands=["plans"])
-@bot.message_handler(func=lambda m: m.text == "📦 Plans")
-def plans_cmd(msg):
-    track_user(msg.from_user.id)
-    uid = msg.from_user.id
-    plans = load_plans()
-    sorted_plans = get_sorted_configured_plans(plans)
-    if not sorted_plans:
-        bot.send_message(msg.chat.id, "<b>📦 ABHI KOI PLAN SET NAHI HUA HAI.</b>", parse_mode="HTML")
-        return
-
-    lines = ["<b>📦 ALL PLANS & BUNDLES (TOP = HIGHEST)</b>"]
-    for pid, p in sorted_plans:
-        price, is_offer, rem_h = get_effective_plan_price(uid, pid, p)
-        days = int(p.get("days") or 0)
-        validity = "LIFETIME" if days <= 0 else f"{days}D"
-        active = " ✅" if is_plan_active(uid, pid) else ""
-        offer_txt = f" (OFFER {rem_h}H)" if is_offer else ""
-
-        expanded = expand_plan_targets(pid, plans)
-        meta = []
-        if p.get("show_videos_count", True):
-            meta.append(f"{len(expanded['videos'])} VID")
-        if p.get("show_folders_count", True):
-            meta.append(f"{len(expanded['folders'])} FLD")
-        meta_str = f" [{' • '.join(meta)}]" if meta else ""
-
-        lines.append(
-            f"• <code>{html.escape(pid)}</code> — <b>{html.escape((p.get('name') or pid).upper())}</b> "
-            f"₹{html.escape(str(price))}{offer_txt} ({validity}){meta_str}{active}"
-        )
-    lines.append("\n<b>BUY:</b> <code>/buy PLAN_ID</code>")
-    lines.append("<b>DEMO:</b> <code>/demo PLAN_ID</code>")
-    bot.send_message(msg.chat.id, "\n".join(lines), parse_mode="HTML")
-
-
-@bot.message_handler(commands=["buy"])
-def buy_cmd(msg):
-    track_user(msg.from_user.id)
-    parts = msg.text.strip().split(maxsplit=1)
-    if len(parts) < 2:
-        bot.reply_to(msg, "<b>USAGE:</b> <code>/buy PLAN_ID</code>", parse_mode="HTML")
-        return
-    pid = parts[1].strip()
-    plans = load_plans()
-    plan = plans.get(pid)
-    if not plan or not is_plan_configured(pid, plan):
-        bot.reply_to(msg, "<b>❌ PLAN NOT FOUND / NOT ACTIVE</b>", parse_mode="HTML")
-        return
-
-    uid = msg.from_user.id
-    price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
-    upi_id = (plan.get("upi_id") or get_config("upi_id") or "example@upi").strip()
-    user_pending_folder[uid] = pid
-
-    upi_url = f"upi://pay?pa={upi_id}&pn=Premium&am={price}&cu=INR"
-    qr_api = f"https://api.qrserver.com/v1/create-qr-code/?size=250x250&margin=10&bgcolor=ffffff&color=000000&data={urllib.parse.quote(upi_url)}"
-
-    caption = (
-        f"<b>💳 {(plan.get('name') or pid).upper()}</b>\n"
-        f"<b>💰 AMOUNT: ₹{html.escape(str(price))}</b>" + (f" <b>(OFFER {rem_h}H)</b>" if is_offer else "") + "\n"
-        f"<b>📌 UPI:</b> <code>{html.escape(upi_id)}</code>\n"
-        "<b>PAYMENT KE BAAD SCREENSHOT PHOTO BHEJEIN.</b>"
-    )
+@bot.callback_query_handler(func=lambda c: c.data == "go_home")
+def go_home_cb(call):
+    safe_answer_cb(call)
+    text, inline = build_main_menu()
     try:
-        bot.send_photo(msg.chat.id, qr_api, caption=caption, parse_mode="HTML")
+        bot.delete_message(call.message.chat.id, call.message.message_id)
     except Exception:
-        bot.send_message(msg.chat.id, caption, parse_mode="HTML")
+        pass
+    bot.send_message(call.message.chat.id, text, reply_markup=inline, parse_mode="HTML")
 
 
-@bot.message_handler(commands=["demo"])
-def demo_cmd(msg):
-    track_user(msg.from_user.id)
-    parts = msg.text.strip().split(maxsplit=1)
-    if len(parts) < 2:
-        bot.reply_to(msg, "<b>USAGE:</b> <code>/demo PLAN_ID</code>", parse_mode="HTML")
-        return
-    pid = parts[1].strip()
-    demos = get_own_plan_demos(pid)
-    if not demos:
-        bot.reply_to(msg, "<b>❌ IS PLAN ME DEMO SET NAHI HAI.</b>", parse_mode="HTML")
-        return
+# ================= USER DOWNLOAD, PLANS & DEMO (BUTTONS) =================
+@bot.callback_query_handler(func=lambda c: c.data == "quick_download")
+def quick_download_cb(call):
+    safe_answer_cb(call)
+    uid = call.from_user.id
+    chat_id = call.message.chat.id
 
-    sec = get_demo_delete_seconds(pid)
-    sent_ids = []
-    for i, d in enumerate(demos, start=1):
-        cap = f"<b>{html.escape(d.get('text') or f'DEMO {i}')}</b>\n<b>AUTO-DELETE: {sec}S</b>"
-        if d.get("type") == "video" and d.get("file_id"):
-            m = bot.send_video(msg.chat.id, d["file_id"], caption=cap, parse_mode="HTML", protect_content=True)
-        elif d.get("type") == "photo" and d.get("file_id"):
-            m = bot.send_photo(msg.chat.id, d["file_id"], caption=cap, parse_mode="HTML")
-        else:
-            m = bot.send_message(msg.chat.id, cap, parse_mode="HTML")
-        sent_ids.append(m.message_id)
-    if sent_ids:
-        set_expiry(msg.from_user.id, sent_ids, msg.chat.id, time.time() + sec)
-
-
-@bot.message_handler(func=lambda m: m.text == "💳 Paid")
-def paid_reply_btn(msg):
-    pid = user_pending_folder.get(msg.from_user.id, "ONLINE_VIP_PLAN")
-    bot.send_message(msg.chat.id, f"<b>📸 {html.escape(pid)} KA SCREENSHOT BHEJEIN.</b>", parse_mode="HTML")
-
-
-@bot.message_handler(func=lambda m: m.text in {"📥 Download", "📂 Folders"})
-def reply_download_btn(msg):
-    track_user(msg.from_user.id)
-    uid = msg.from_user.id
     plans = load_plans()
     vids = []
     for pid in get_active_grants(uid):
@@ -642,46 +563,258 @@ def reply_download_btn(msg):
     vids = list(dict.fromkeys(vids))
 
     folders = get_folders() or []
-    unlocked = [f for f in folders if has_any_folder_access(uid, f)]
+    unlocked_folders = [f for f in folders if has_any_folder_access(uid, f)]
 
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     if vids:
-        cap = get_video_caption_html("Auto-delete in 25 min")
-        sent_ids = []
-        for vid in vids:
-            try:
-                m = bot.send_video(msg.chat.id, vid, caption=cap, parse_mode="HTML", protect_content=True)
-                sent_ids.append(m.message_id)
-            except Exception:
-                pass
-        if sent_ids:
-            set_expiry(uid, sent_ids, msg.chat.id, time.time() + 1500)
+        kb.add(telebot.types.InlineKeyboardButton(f"🎬 PLAN VIDEOS ({len(vids)})", callback_data="send_plan_videos"))
+    for f in unlocked_folders:
+        kb.add(telebot.types.InlineKeyboardButton(f"📂 {f.upper()} ✅", callback_data=f"quick_open_{f}"))
+    kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="paid_main"))
+    kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
+    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
-    if not unlocked and not vids and not is_admin(uid):
-        bot.send_message(msg.chat.id, "<b>❌ KOI ACTIVE PLAN YA PASS NAHI HAI.</b>\n<code>/plans</code>", parse_mode="HTML")
-        return
-
-    kb = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True)
-    for f in unlocked:
-        kb.add(f"📂 {f}")
-    kb.row("📥 Download", "📦 Plans")
-    kb.row("📂 Folders", "💳 Paid")
-    bot.send_message(msg.chat.id, "<b>UNLOCKED FOLDERS:</b>", reply_markup=kb, parse_mode="HTML")
+    msg = "<b>📥 YOUR UNLOCKED CONTENT</b>" if (vids or unlocked_folders or is_admin(uid)) else "<b>❌ KOI ACTIVE PLAN YA PASS NAHI HAI.</b>"
+    try:
+        bot.edit_message_text(msg, chat_id, call.message.message_id, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        bot.send_message(chat_id, msg, reply_markup=kb, parse_mode="HTML")
 
 
-@bot.message_handler(func=lambda m: m.text and m.text.startswith("📂 "))
-def reply_open_folder(msg):
-    folder = msg.text.replace("📂 ", "", 1).strip()
-    if not has_any_folder_access(msg.from_user.id, folder):
-        bot.send_message(msg.chat.id, "<b>🔒 LOCKED / EXPIRED</b>", parse_mode="HTML")
+@bot.callback_query_handler(func=lambda c: c.data == "send_plan_videos")
+def send_plan_videos_cb(call):
+    safe_answer_cb(call)
+    uid = call.from_user.id
+    chat_id = call.message.chat.id
+    plans = load_plans()
+    vids = []
+    if is_admin(uid):
+        for p in plans.values():
+            vids.extend(p.get("videos") or [])
+    else:
+        for pid in get_active_grants(uid):
+            vids.extend(expand_plan_targets(pid, plans)["videos"])
+    vids = list(dict.fromkeys(vids))
+    cap = get_video_caption_html("Auto-delete in 25 min")
+    sent_ids = []
+    for vid in vids:
+        try:
+            m = bot.send_video(chat_id, vid, caption=cap, parse_mode="HTML", protect_content=True)
+            sent_ids.append(m.message_id)
+        except Exception:
+            pass
+    if sent_ids:
+        set_expiry(uid, sent_ids, chat_id, time.time() + 1500)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("quick_open_"))
+def quick_open_cb(call):
+    safe_answer_cb(call)
+    uid = call.from_user.id
+    folder = call.data.replace("quick_open_", "", 1).strip()
+    if not has_any_folder_access(uid, folder):
+        bot.send_message(call.message.chat.id, "<b>🔒 LOCKED / EXPIRED</b>", parse_mode="HTML")
         return
     vids = get_videos(folder) or []
     cap = get_video_caption_html(f"{folder} • Auto-delete 25m")
     sent_ids = []
     for v in vids:
-        m = bot.send_video(msg.chat.id, v["file_id"], caption=cap, parse_mode="HTML", protect_content=True)
-        sent_ids.append(m.message_id)
+        try:
+            m = bot.send_video(call.message.chat.id, v["file_id"], caption=cap, parse_mode="HTML", protect_content=True)
+            sent_ids.append(m.message_id)
+        except Exception:
+            pass
     if sent_ids:
-        set_expiry(msg.from_user.id, sent_ids, msg.chat.id, time.time() + 1500)
+        set_expiry(uid, sent_ids, call.message.chat.id, time.time() + 1500)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "plans_menu")
+def plans_menu_cb(call):
+    safe_answer_cb(call)
+    uid = call.from_user.id
+    plans = load_plans()
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    sorted_plans = get_sorted_configured_plans(plans)
+
+    for pid, p in sorted_plans:
+        pname = (p.get("name") or pid).upper()
+        price, is_offer, rem_h = get_effective_plan_price(uid, pid, p)
+        days = int(p.get("days") or 0)
+        validity = "LIFETIME" if days <= 0 else f"{days}D"
+        offer_tag = f" • OFFER {rem_h}H" if is_offer else ""
+        active_tag = " ✅" if is_plan_active(uid, pid) else ""
+
+        expanded = expand_plan_targets(pid, plans)
+        meta = []
+        if p.get("show_videos_count", True):
+            meta.append(f"{len(expanded['videos'])} VID")
+        if p.get("show_folders_count", True):
+            meta.append(f"{len(expanded['folders'])} FLD")
+        meta_str = f" [{' • '.join(meta)}]" if meta else ""
+
+        icon = "💎" if (pid == BUNDLE_ID or p.get("is_bundle")) else ("👑" if pid == "ONLINE_VIP_PLAN" else "📦")
+        kb.add(telebot.types.InlineKeyboardButton(f"{icon} {pname} ({validity}) • ₹{price}{meta_str}{offer_tag}{active_tag}", callback_data=f"view_plan_{pid}"))
+
+    kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
+    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+
+    text = "<b>📦 ALL PLANS & BUNDLES</b>\n<b>SABSE MEHNGA / ALL-ACCESS PLAN SABSE UPAR HAI.</b>" if sorted_plans else "<b>📦 ABHI KOI PLAN SET NAHI HUA HAI.</b>"
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        bot.send_message(call.message.chat.id, text, reply_markup=kb, parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("view_plan_"))
+def view_plan_cb(call):
+    pid = call.data.replace("view_plan_", "", 1)
+    plans = load_plans()
+    plan = plans.get(pid)
+    if not plan:
+        safe_answer_cb(call, "Plan not found", alert=True)
+        return
+    safe_answer_cb(call)
+
+    uid = call.from_user.id
+    price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
+    days = int(plan.get("days") or 0)
+    validity = "LIFETIME" if days <= 0 else f"{days} DAYS"
+    expanded = expand_plan_targets(pid, plans)
+
+    lines = [
+        f"<b>📦 {html.escape((plan.get('name') or pid).upper())}</b>",
+        f"<b>💰 PRICE: ₹{html.escape(str(price))}</b>" + (f" <s>₹{html.escape(str(plan.get('price')))}</s> <b>(OFFER: {rem_h}H)</b>" if is_offer else ""),
+        f"<b>⏳ VALIDITY: {validity}</b>",
+    ]
+    if plan.get("show_videos_count", True):
+        lines.append(f"<b>🎬 VIDEOS: {len(expanded['videos'])}</b>")
+    if plan.get("show_folders_count", True):
+        lines.append(f"<b>📂 FOLDERS: {len(expanded['folders'])}</b>")
+    if pid == BUNDLE_ID or plan.get("is_bundle"):
+        inc = [plans.get(x, {}).get("name", x).upper() for x in (plan.get("included_plans") or [])]
+        lines.append("<b>🧩 INCLUDED:</b> " + (", ".join(f"<b>{html.escape(x)}</b>" for x in inc) or "<b>NONE</b>"))
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(telebot.types.InlineKeyboardButton(f"💳 BUY {(plan.get('name') or pid).upper()} ₹{price}", callback_data=f"buy_plan_{pid}"))
+    if has_own_plan_demo(pid, plans):
+        kb.add(telebot.types.InlineKeyboardButton("👁️ PLAN DEMO", callback_data=f"demo_plan_{pid}_0"))
+    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+
+    try:
+        bot.edit_message_text("\n".join(lines), call.message.chat.id, call.message.message_id, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        bot.send_message(call.message.chat.id, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
+
+
+def send_demo_slide(chat_id, user_id, plan_id, index=0, old_message_id=None):
+    if old_message_id:
+        try:
+            bot.delete_message(chat_id, old_message_id)
+        except Exception:
+            pass
+    demos = get_own_plan_demos(plan_id)
+    if not demos:
+        bot.send_message(chat_id, "<b>❌ IS PLAN ME DEMO SET NAHI HAI.</b>", parse_mode="HTML")
+        return
+    idx = index % len(demos)
+    demo = demos[idx]
+    sec = get_demo_delete_seconds(plan_id)
+    caption = f"<b>{html.escape(demo.get('text') or f'DEMO {idx+1}/{len(demos)}')}</b>\n<b>AUTO-DELETE: {sec}S</b>"
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    if len(demos) > 1:
+        nxt = (idx + 1) % len(demos)
+        kb.add(telebot.types.InlineKeyboardButton(f"⏭️ NEXT DEMO ({nxt+1}/{len(demos)})", callback_data=f"demo_plan_{plan_id}_{nxt}"))
+    kb.add(telebot.types.InlineKeyboardButton("💳 BUY NOW", callback_data=f"buy_plan_{plan_id}"))
+    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+
+    mtype, fid = demo.get("type"), demo.get("file_id")
+    if mtype == "video" and fid:
+        m = bot.send_video(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=kb, protect_content=True)
+    elif mtype == "photo" and fid:
+        m = bot.send_photo(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=kb)
+    else:
+        m = bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=kb)
+    set_expiry(user_id, [m.message_id], chat_id, time.time() + sec)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("demo_plan_"))
+def demo_plan_cb(call):
+    safe_answer_cb(call)
+    rest = call.data.replace("demo_plan_", "", 1)
+    if "_" in rest:
+        pid, idx_s = rest.rsplit("_", 1)
+        idx = int(idx_s) if idx_s.isdigit() else 0
+    else:
+        pid, idx = rest, 0
+    send_demo_slide(call.message.chat.id, call.from_user.id, pid, idx, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("buy_plan_"))
+def buy_plan_cb(call):
+    safe_answer_cb(call)
+    pid = call.data.replace("buy_plan_", "", 1)
+    plans = load_plans()
+    plan = plans.get(pid)
+    if not plan:
+        return
+    uid = call.from_user.id
+    price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
+    upi_id = (plan.get("upi_id") or get_config("upi_id") or "example@upi").strip()
+    user_pending_folder[uid] = pid
+    upi_url = f"upi://pay?pa={upi_id}&pn=Premium&am={price}&cu=INR"
+    qr_api = f"https://api.qrserver.com/v1/create-qr-code/?size=250x250&margin=10&bgcolor=ffffff&color=000000&data={urllib.parse.quote(upi_url)}"
+
+    caption = (
+        f"<b>💳 {(plan.get('name') or pid).upper()}</b>\n"
+        f"<b>💰 AMOUNT: ₹{html.escape(price)}</b>" + (f" <b>(OFFER: {rem_h}H)</b>" if is_offer else "") + "\n"
+        f"<b>📌 UPI:</b> <code>{html.escape(upi_id)}</code>"
+    )
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
+    if has_own_plan_demo(pid, plans):
+        kb.add(telebot.types.InlineKeyboardButton("👁️ PLAN DEMO", callback_data=f"demo_plan_{pid}_0"))
+    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+
+    try:
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
+    try:
+        bot.send_photo(call.message.chat.id, qr_api, caption=caption, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        bot.send_message(call.message.chat.id, caption, reply_markup=kb, parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "paid_main")
+def paid_main_cb(call):
+    safe_answer_cb(call)
+    pid = user_pending_folder.get(call.from_user.id, "ONLINE_VIP_PLAN")
+    bot.send_message(call.message.chat.id, f"<b>📸 {html.escape(pid)} KA PAYMENT SCREENSHOT BHEJEIN.</b>", parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("paid_plan_"))
+def paid_plan_cb(call):
+    safe_answer_cb(call)
+    pid = call.data.replace("paid_plan_", "", 1)
+    user_pending_folder[call.from_user.id] = pid
+    bot.send_message(call.message.chat.id, f"<b>📸 {html.escape(pid)} KA PAYMENT SCREENSHOT BHEJEIN.</b>", parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "folder_pass_menu")
+def folder_pass_menu(call):
+    folders = get_folders() or []
+    if not folders:
+        safe_answer_cb(call, "No folders", alert=True)
+        return
+    safe_answer_cb(call)
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    for f in folders:
+        price = get_config(f"folder_price_{f}") or "49"
+        tag = " ✅" if has_any_folder_access(call.from_user.id, f) else f" 🔒 ₹{price}"
+        kb.add(telebot.types.InlineKeyboardButton(f"📂 {f.upper()}{tag}", callback_data=f"quick_open_{f}"))
+    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+    bot.send_message(call.message.chat.id, "<b>📁 FOLDER PASSES</b>", reply_markup=kb, parse_mode="HTML")
 
 
 # ================= CHANNEL AUTO SAVE =================
@@ -690,7 +823,7 @@ def auto_save_channel(msg):
     add_video(channel_folder, msg.video.file_id)
 
 
-# ================= ADMIN COMMAND PANEL =================
+# ================= ADMIN PANEL (COMMANDS ONLY) =================
 @bot.message_handler(commands=["admin"])
 def admin_panel(msg):
     if not is_admin(msg.from_user.id):
@@ -712,7 +845,8 @@ def admin_panel(msg):
         "• <code>/setrenew PLAN_ID RENEW_PRICE WINDOW_DAYS</code>\n"
         "• <code>/toggleplanmeta PLAN_ID videos|folders</code>\n\n"
         "<b>🎬 DEMOS & AUTO-DELETE</b>\n"
-        "• <code>/demo PLAN_ID</code>\n"
+        "• <code>/setdemo PLAN_ID</code> (phir video/photo + caption bhejein)\n"
+        "• <code>/addplanvideo PLAN_ID</code> (phir videos bhejein)\n"
         "• <code>/setdemoexpiry [PLAN_ID] SECONDS</code>\n\n"
         "<b>📂 FOLDERS & CHANNEL</b>\n"
         "• <code>/setfolder NAME</code> | <code>/setchannelfolder NAME</code>\n"
@@ -786,6 +920,32 @@ def setimage_cmd(msg):
     if is_admin(msg.from_user.id):
         admin_states[msg.from_user.id] = {"mode": "set_start_image"}
         bot.reply_to(msg, "<b>📸 START BANNER PHOTO BHEJEIN</b>", parse_mode="HTML")
+
+
+@bot.message_handler(commands=["setdemo"])
+def setdemo_cmd(msg):
+    if not is_admin(msg.from_user.id):
+        return
+    parts = msg.text.strip().split(maxsplit=1)
+    if len(parts) < 2:
+        bot.reply_to(msg, "<b>USAGE:</b> <code>/setdemo PLAN_ID</code>", parse_mode="HTML")
+        return
+    pid = parts[1].strip()
+    admin_states[msg.from_user.id] = {"mode": "set_plan_demo", "plan_id": pid}
+    bot.reply_to(msg, f"<b>🎬 {html.escape(pid)} KE LIYE VIDEO/PHOTO + CAPTION BHEJEIN</b>", parse_mode="HTML")
+
+
+@bot.message_handler(commands=["addplanvideo"])
+def addplanvideo_cmd(msg):
+    if not is_admin(msg.from_user.id):
+        return
+    parts = msg.text.strip().split(maxsplit=1)
+    if len(parts) < 2:
+        bot.reply_to(msg, "<b>USAGE:</b> <code>/addplanvideo PLAN_ID</code>", parse_mode="HTML")
+        return
+    pid = parts[1].strip()
+    admin_states[msg.from_user.id] = {"mode": "add_plan_video", "plan_id": pid}
+    bot.reply_to(msg, f"<b>📥 {html.escape(pid)} ME ADD KARNE KE LIYE VIDEOS BHEJEIN</b>", parse_mode="HTML")
 
 
 @bot.message_handler(commands=["broadcast"])
@@ -1011,11 +1171,13 @@ def sendoffer_cmd(msg):
     users = sorted(set(list(get_all_users() or []) + list(all_user_ids)))
     folders = get_folders() or []
     targets = [u for u in users if get_user_category(u, folders)[0] == "none"]
-    offer_txt = get_config("offer_text") or "Special offer! /plans check karein."
+    offer_txt = get_config("offer_text") or "Special offer! Plans check karein."
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
     sent = 0
     for u in targets:
         try:
-            bot.send_message(u, f"<b>🎁 {html.escape(offer_txt)}</b>\n<code>/plans</code>", parse_mode="HTML")
+            bot.send_message(u, f"<b>🎁 {html.escape(offer_txt)}</b>", reply_markup=kb, parse_mode="HTML")
             sent += 1
             time.sleep(0.04)
         except Exception:
@@ -1093,10 +1255,33 @@ def handle_media(msg):
     state = admin_states.get(uid)
 
     if is_admin(uid) and isinstance(state, dict):
-        if state.get("mode") == "set_start_image" and msg.content_type == "photo":
+        mode = state.get("mode")
+        pid = state.get("plan_id")
+        if mode == "set_start_image" and msg.content_type == "photo":
             set_config("start_image", msg.photo[-1].file_id)
             admin_states[uid] = None
             bot.reply_to(msg, "<b>✅ START BANNER UPDATED</b>", parse_mode="HTML")
+            return
+        if mode == "set_plan_demo" and pid:
+            plans = load_plans()
+            p = plans.setdefault(pid, {"videos": [], "demos": [], "folders": []})
+            mtype = "video" if msg.content_type == "video" else "photo"
+            fid = msg.video.file_id if mtype == "video" else msg.photo[-1].file_id
+            demos = list(p.get("demos") or [])
+            demos.append({"file_id": fid, "type": mtype, "text": (msg.caption or "").strip()})
+            p["demos"] = demos
+            p["demo"] = demos[-1]
+            save_plans(plans)
+            admin_states[uid] = None
+            bot.reply_to(msg, f"<b>✅ DEMO ADDED TO {html.escape(pid)} (Total: {len(demos)})</b>", parse_mode="HTML")
+            return
+        if mode == "add_plan_video" and pid and msg.content_type == "video":
+            plans = load_plans()
+            vids = plans.setdefault(pid, {}).setdefault("videos", [])
+            if msg.video.file_id not in vids:
+                vids.append(msg.video.file_id)
+                save_plans(plans)
+            bot.reply_to(msg, f"<b>✅ VIDEO ADDED TO {html.escape(pid)} (Total: {len(vids)})</b>", parse_mode="HTML")
             return
 
     if is_admin(uid) and msg.content_type == "video" and uid in current_folder:
@@ -1126,6 +1311,37 @@ def handle_media(msg):
             "<b>ADMIN KO BHEJ DIYA GAYA HAI, APPROVAL KA WAIT KAREIN.</b>",
             parse_mode="HTML",
         )
+
+
+@bot.message_handler(func=lambda m: m.text == "📥 Download")
+def reply_download_btn(msg):
+    track_user(msg.from_user.id)
+    uid = msg.from_user.id
+    folders = get_folders() or []
+    unlocked = [f for f in folders if has_any_folder_access(uid, f)]
+    if not unlocked and not get_active_grants(uid) and not is_admin(uid):
+        bot.send_message(msg.chat.id, "<b>❌ ACTIVE PLAN REQUIRED</b>", parse_mode="HTML")
+        return
+    kb = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True)
+    for f in unlocked:
+        kb.add(f"📂 {f}")
+    bot.send_message(msg.chat.id, "<b>SELECT FOLDER:</b>", reply_markup=kb, parse_mode="HTML")
+
+
+@bot.message_handler(func=lambda m: m.text and m.text.startswith("📂 "))
+def reply_open_folder(msg):
+    folder = msg.text.replace("📂 ", "", 1).strip()
+    if not has_any_folder_access(msg.from_user.id, folder):
+        bot.send_message(msg.chat.id, "<b>🔒 LOCKED / EXPIRED</b>", parse_mode="HTML")
+        return
+    vids = get_videos(folder) or []
+    cap = get_video_caption_html(f"{folder} • Auto-delete 25m")
+    sent_ids = []
+    for v in vids:
+        m = bot.send_video(msg.chat.id, v["file_id"], caption=cap, parse_mode="HTML", protect_content=True)
+        sent_ids.append(m.message_id)
+    if sent_ids:
+        set_expiry(msg.from_user.id, sent_ids, msg.chat.id, time.time() + 1500)
 
 
 print("Bot Running...")
