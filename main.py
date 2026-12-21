@@ -22,12 +22,12 @@ sent_videos = {}
 current_folder = {}
 admin_states = {}
 user_pending_folder = {}
-user_qr_msg_id = {}         # {(chat_id, uid, pid): message_id}
-user_demo_msg_ids = {}      # {(chat_id, uid): [message_ids]}
-user_start_msg_ids = {}     # {(chat_id, uid): [message_ids]}
-user_files_end_msg_id = {}  # {(chat_id, uid): message_id}
-user_folder_offset = {}     # {(chat_id, uid, folder): next_offset}
-user_dl_offset = {}         # {(chat_id, uid, folder): next_offset}
+user_qr_msg_id = {}          # {(chat_id, uid, pid): message_id}
+user_demo_msg_ids = {}       # {(chat_id, uid): [message_ids]}
+user_start_msg_ids = {}      # {(chat_id, uid): [message_ids]}
+user_files_end_msg_id = {}   # {(chat_id, uid): message_id}
+user_folder_offset = {}      # {(chat_id, uid, folder): next_offset}
+user_dl_offset = {}          # {(chat_id, uid, folder): next_offset}
 user_dl_awaiting_ss = set()  # {(chat_id, uid)}
 all_user_ids = set()
 channel_folder = "DEFAULT"
@@ -390,7 +390,7 @@ def get_cached_users(force_reload=False):
     return list(merged)
 
 
-# ================= REVENUE LEDGER =================
+# ================= REVENUE & APPROVAL LEDGER =================
 def record_revenue_entry(uid, pid, amount):
     try:
         amt = float(str(amount or 0).strip())
@@ -411,6 +411,40 @@ def record_revenue_entry(uid, pid, amount):
     set_config("revenue_ledger", json.dumps(entries[-5000:]))
     with _lock:
         _stats_cache["ts"] = 0.0
+
+
+def record_approval_ledger(uid, pid, expires_at=0, days=0):
+    now = time.time()
+    date_str = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    raw = get_config("approval_ledger")
+    entries = []
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                entries = parsed
+        except Exception:
+            entries = []
+    entries.append({
+        "uid": int(uid),
+        "pid": str(pid),
+        "ts": now,
+        "date": date_str,
+        "expires_at": float(expires_at or 0),
+        "days": int(days or 0),
+    })
+    set_config("approval_ledger", json.dumps(entries[-10000:]))
+
+
+def load_approval_ledger():
+    raw = get_config("approval_ledger")
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
 
 
 def get_total_revenue():
@@ -830,6 +864,7 @@ def is_plan_active(uid, plan_id, now=None):
     return False
 
 
+# STRICT LOCK: Non-admin users ONLY unlock folders via active grants (no implicit DB/config bypass)
 def has_any_folder_access(uid, folder, now=None):
     if is_admin(uid):
         return True
@@ -848,14 +883,6 @@ def has_any_folder_access(uid, folder, now=None):
     }
     if any(k in active for k in pass_keys):
         return True
-
-    try:
-        if has_folder_access_db(uid, resolved):
-            ft = str(get_config(f"folder_time_{uid}_{resolved}") or "").strip().lower()
-            if ft not in {"", "none", "null", "0", "false"}:
-                return True
-    except Exception:
-        pass
 
     plans = load_plans()
     for gid in active:
@@ -923,6 +950,7 @@ def grant_folder_forward_access(uid, folder):
     grants[make_folder_pass_id(resolved)] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0}
     grants[_folder_fwd_grant_key(resolved)] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0, "folder": fname}
     save_user_grants(uid, grants)
+    record_approval_ledger(uid, _folder_fwd_grant_key(resolved), expires_at=0, days=0)
 
 
 def grant_plan_access(uid, plan_id):
@@ -942,6 +970,7 @@ def grant_plan_access(uid, plan_id):
         grants = load_user_grants(uid, force_reload=True)
         grants[make_folder_pass_id(fname)] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0}
         save_user_grants(uid, grants)
+        record_approval_ledger(uid, make_folder_pass_id(fname), expires_at=0, days=0)
         return 0
 
     plans = load_plans()
@@ -968,6 +997,7 @@ def grant_plan_access(uid, plan_id):
                 grants[_folder_fwd_grant_key(resolved)] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
 
     save_user_grants(uid, grants)
+    record_approval_ledger(uid, plan_id, expires_at=expires_at, days=days)
     return expires_at
 
 
@@ -1533,16 +1563,6 @@ def _collect_user_access_signals(uid, now, folders):
         resolved = _resolve_folder_name(f)
         if has_any_folder_access(uid, resolved, now):
             fp_folders.add(resolved)
-            continue
-        try:
-            if has_folder_access_db(uid, resolved):
-                fp_folders.add(resolved)
-                continue
-        except Exception:
-            pass
-        ft = str(get_config(f"folder_time_{uid}_{resolved}") or "").strip().lower()
-        if ft and ft not in {"none", "null", "0", "false", "n/a"}:
-            fp_folders.add(resolved)
 
     expiring_soon = False
     for k, info in (grants or {}).items():
@@ -1587,6 +1607,7 @@ def _compute_user_stats_bg(force_reload=False):
         non_buyers = set()
         expiring_users = set()
         plan_users_map = {}
+        total_active_plans = 0
 
         for uid in scanned:
             is_vip_29, fp_folders, expiring_soon, plan_members = _collect_user_access_signals(uid, now, folders)
@@ -1605,6 +1626,14 @@ def _compute_user_stats_bg(force_reload=False):
                 non_buyers.add(uid)
             for pid, p_uids in plan_members.items():
                 plan_users_map.setdefault(pid, set()).update(p_uids)
+                total_active_plans += len(p_uids)
+
+        ledger = load_approval_ledger()
+        date_counts = {}
+        for entry in ledger:
+            d = str((entry or {}).get("date") or "")
+            if d:
+                date_counts[d] = date_counts.get(d, 0) + 1
 
         revenue = get_total_revenue()
         if revenue <= 0:
@@ -1623,6 +1652,9 @@ def _compute_user_stats_bg(force_reload=False):
             "folder_pass_users": sorted(folder_pass_users),
             "folder_breakdown": {k: sorted(v) for k, v in folder_breakdown.items()},
             "plan_users_map": {k: sorted(v) for k, v in plan_users_map.items()},
+            "total_active_plans": total_active_plans,
+            "total_approvals_logged": len(ledger),
+            "date_counts": dict(sorted(date_counts.items(), reverse=True)[:7]),
             "revenue": revenue,
             "ready": True,
         }
@@ -1664,6 +1696,9 @@ def _get_stats_or_start_bg(force_reload=False):
         "folder_pass_users": [],
         "folder_breakdown": {},
         "plan_users_map": {},
+        "total_active_plans": 0,
+        "total_approvals_logged": len(load_approval_ledger()),
+        "date_counts": {},
         "revenue": get_total_revenue(),
         "ready": False,
     }
@@ -1678,6 +1713,7 @@ def _build_user_stats_home(force_reload=False):
     vip_users = snap["vip_users"]
     fp_users = snap["folder_pass_users"]
     folder_breakdown = snap.get("folder_breakdown") or {}
+    date_counts = snap.get("date_counts") or {}
     revenue = snap.get("revenue", 0.0)
     ready = snap.get("ready", False)
 
@@ -1686,13 +1722,19 @@ def _build_user_stats_home(force_reload=False):
         parts = [f"<code>{html.escape(k)}</code>: <b>{len(v)}</b>" for k, v in sorted(folder_breakdown.items())]
         fp_detail = "\n  • Folder Passes Breakup: " + ", ".join(parts)
 
+    date_detail = ""
+    if date_counts:
+        d_parts = [f"<code>{html.escape(d)}</code>: <b>{c}</b>" for d, c in list(date_counts.items())[:4]]
+        date_detail = "\n  • Date-wise Approvals: " + ", ".join(d_parts)
+
     lines = [
         "<b>📊 USER STATS & INCOME</b>",
         f"• Total Users: <b>{total}</b>",
         f"• Buy Kiye (Buyers): <b>{len(buyers)}</b>" if ready else "• Buy Kiye (Buyers): <i>syncing...</i>",
         f"• Nahi Liye (Non-Buyers): <b>{len(non_buyers)}</b>" if ready else "• Nahi Liye (Non-Buyers): <i>syncing...</i>",
+        f"• Active Plan Assignments: <b>{snap.get('total_active_plans', 0)}</b> | Total Approved Logs: <b>{snap.get('total_approvals_logged', 0)}</b>",
         f"• Main VIP Users: <b>{len(vip_users)}</b>",
-        f"• Folder Pass Users: <b>{len(fp_users)}</b>{fp_detail}",
+        f"• Folder Pass Users: <b>{len(fp_users)}</b>{fp_detail}{date_detail}",
         f"• Expiring Soon: <b>{len(expiring)}</b>",
         f"• Total Income / Revenue: <b>₹{revenue:,.0f}</b>",
     ]
@@ -1741,10 +1783,16 @@ def _build_stats_user_page(bucket, page=0, force_reload=False):
         lines.append("<i>Is list me koi user nahi mila.</i>")
     else:
         for idx, u in enumerate(chunk, start=start + 1):
-            active_pids = list(get_active_grants(u).keys())
-            names = [get_plan_display_name(p, plans) for p in active_pids[:3]]
+            active_grants = get_active_grants(u)
+            names = [get_plan_display_name(p, plans) for p in list(active_grants.keys())[:3]]
             plans_txt = ", ".join(names) if names else "None"
-            lines.append(f"{idx}. {get_user_display_label(u)}\n   📦 <b>{html.escape(plans_txt)}</b>")
+            dates = [
+                datetime.datetime.fromtimestamp(float(v.get("granted_at") or 0)).strftime("%d %b")
+                for v in active_grants.values()
+                if float((v or {}).get("granted_at") or 0) > 0
+            ]
+            date_txt = f" • 📅 {', '.join(dates[:2])}" if dates else ""
+            lines.append(f"{idx}. {get_user_display_label(u)}\n   📦 <b>{html.escape(plans_txt)}</b>{html.escape(date_txt)}")
             kb.add(
                 telebot.types.InlineKeyboardButton(f"🔍 #{idx}", callback_data=f"adm_ud_{u}"),
                 telebot.types.InlineKeyboardButton(f"🚫 REV #{idx}", callback_data=f"adm_rev_{u}_ALL"),
@@ -1771,15 +1819,22 @@ def _build_plan_users_home(force_reload=False):
     plans = load_plans()
     plan_users_map = snap.get("plan_users_map") or {}
     folder_breakdown = snap.get("folder_breakdown") or {}
+    date_counts = snap.get("date_counts") or {}
 
     buyers_cnt = len(snap.get("buyers") or [])
     non_buyers_cnt = len(snap.get("non_buyers") or [])
     fp_total_cnt = len(snap.get("folder_pass_users") or [])
+    active_plan_rows = sum(1 for v in plan_users_map.values() if len(v) > 0)
+
+    date_line = ""
+    if date_counts:
+        d_txt = ", ".join(f"{d} ({c})" for d, c in list(date_counts.items())[:3])
+        date_line = f"\n• 📅 Dates: <b>{html.escape(d_txt)}</b>"
 
     lines = [
-        "<b>📦 PLAN USERS FLOW (AUTO-SYNCED)</b>",
-        f"• Total: <b>{snap['total_users']}</b> | ✅ Buy Kiye: <b>{buyers_cnt}</b> | ❌ Nahi Liye: <b>{non_buyers_cnt}</b>",
-        f"• 📂 Folder Pass Users: <b>{fp_total_cnt}</b>",
+        "<b>📦 PLAN USERS FLOW (DATE & PLAN TRACKED)</b>",
+        f"• Total Users: <b>{snap['total_users']}</b> | ✅ Buy Kiye: <b>{buyers_cnt}</b> | ❌ Nahi Liye: <b>{non_buyers_cnt}</b>",
+        f"• Active Plans/Passes With Users: <b>{active_plan_rows}</b> | 📂 Folder Pass Users: <b>{fp_total_cnt}</b>{date_line}",
         "",
     ]
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
@@ -1809,7 +1864,7 @@ def _build_plan_users_home(force_reload=False):
         pname = get_plan_display_name(pid, plans)
         pkey = _short_key(_plan_user_keys, pid)
         icon = "📂" if (is_folder_pass_id(pid) or is_folder_fwd_pass_id(pid)) else "📦"
-        kb.add(telebot.types.InlineKeyboardButton(f"{icon} {pname} ({cnt})", callback_data=f"adm_pu_plan_{pkey}_0"))
+        kb.add(telebot.types.InlineKeyboardButton(f"{icon} {pname} ({cnt} users)", callback_data=f"adm_pu_plan_{pkey}_0"))
 
     kb.row(
         telebot.types.InlineKeyboardButton("🔄 FORCE SYNC", callback_data="adm_pu_sync"),
@@ -1835,10 +1890,16 @@ def _build_plan_users_page(pid, page=0, force_reload=False):
     for idx, u in enumerate(chunk, start=start + 1):
         grants = load_user_grants(u)
         info = grants.get(pid) or {}
+        granted_at = float(info.get("granted_at") or 0)
         exp = float(info.get("expires_at") or 0)
+        grant_txt = datetime.datetime.fromtimestamp(granted_at).strftime("%d %b %Y") if granted_at > 0 else "Date N/A"
         exp_txt = "LIFETIME" if exp == 0 else format_expiry_text(exp)
         all_names = [get_plan_display_name(p, plans) for p in list(get_active_grants(u).keys())[:3]] or [pname]
-        lines.append(f"{idx}. {get_user_display_label(u)}\n   📦 <b>{html.escape(', '.join(all_names))}</b>\n   ⏳ <b>{html.escape(exp_txt)}</b>")
+        lines.append(
+            f"{idx}. {get_user_display_label(u)}\n"
+            f"   📦 <b>{html.escape(', '.join(all_names))}</b>\n"
+            f"   📅 Liya: <b>{html.escape(grant_txt)}</b> • ⏳ <b>{html.escape(exp_txt)}</b>"
+        )
         kb.add(
             telebot.types.InlineKeyboardButton(f"🔍 DETAIL #{idx}", callback_data=f"adm_ud_{u}"),
             telebot.types.InlineKeyboardButton(f"🚫 REVOKE #{idx}", callback_data=f"adm_rev_{u}_{pid}"),
@@ -2371,7 +2432,7 @@ def paid_plan_cb(call):
     )
 
 
-# ================= FOLDER PASSES (PURANE FLOW JAISA) =================
+# ================= FOLDER PASSES (STRICT LOCK UNTIL APPROVED) =================
 @bot.callback_query_handler(func=lambda c: c.data == "folder_pass_menu")
 def folder_pass_menu(call):
     folders = get_cached_folders()
