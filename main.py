@@ -803,9 +803,10 @@ def has_any_folder_access(uid, folder, now=None):
             return True
     except Exception:
         pass
-    pass_key = make_folder_pass_id(resolved)
     active = get_active_grants(uid, now)
-    return pass_key in active or make_folder_pass_id(folder) in active
+    pass_key = make_folder_pass_id(resolved)
+    fwd_key = _folder_fwd_grant_key(resolved)
+    return any(k in active for k in (pass_key, make_folder_pass_id(folder), fwd_key))
 
 
 def get_user_accessible_folders(uid, now=None):
@@ -874,10 +875,12 @@ def grant_plan_access(uid, plan_id):
     price, _, _ = get_effective_plan_price(uid, plan_id)
     record_revenue_entry(uid, plan_id, price)
 
+    # 1) Folder Share/Forward pass -> sirf us folder ka forward/download grant
     if is_folder_fwd_pass_id(plan_id):
         grant_folder_forward_access(uid, folder_from_pass_id(plan_id))
         return 0
 
+    # 2) Single Folder pass -> sirf WAHI folder unlock (baaki folders lock rahenge)
     if is_folder_pass_id(plan_id):
         fname = _resolve_folder_name(folder_from_pass_id(plan_id))
         grant_folder_access_db(uid, fname)
@@ -887,30 +890,30 @@ def grant_plan_access(uid, plan_id):
         save_user_grants(uid, grants)
         return 0
 
+    # 3) DOWNLOAD VIDEOS / ONLINE_VIP_PLAN -> folders unlock NAHI karega
     plans = load_plans()
     plan = plans.get(plan_id) or {}
     days = int(plan.get("days") or 0)
     expires_at = 0 if days <= 0 else now + (days * 86400)
 
     grants = load_user_grants(uid, force_reload=True)
-    expanded = expand_plan_targets(plan_id, plans)
-    for target_pid in expanded["plans"]:
-        if target_pid == "ONLINE_VIP_PLAN" and not plan.get("allow_vip_inside") and is_premium_plan_id(plan_id):
-            continue
-        grants[target_pid] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
-        if target_pid == "ONLINE_VIP_PLAN":
-            add_premium(uid)
-            set_config(f"vip_time_{uid}", str(now))
-            set_config(f"vip_viewer_{uid}", "1")
+    grants[plan_id] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
+    if plan_id == "ONLINE_VIP_PLAN":
+        add_premium(uid)
+        set_config(f"vip_time_{uid}", str(now))
+        set_config(f"vip_viewer_{uid}", "1")
 
-    for fname in expanded["folders"]:
-        resolved = _resolve_folder_name(fname)
-        grant_folder_access_db(uid, resolved)
-        set_config(f"folder_time_{uid}_{resolved}", str(now))
-        grants[make_folder_pass_id(resolved)] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
-        if is_premium_plan_id(plan_id) and plan.get("includes_forward", True):
-            set_config(_folder_fwd_key(uid, resolved), "1")
-            grants[_folder_fwd_grant_key(resolved)] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
+    # Sirf explicit bundle/premium plan me folders unlock honge (VIP me nahi)
+    if is_premium_plan_id(plan_id) or plan.get("is_bundle"):
+        expanded = expand_plan_targets(plan_id, plans)
+        for fname in expanded["folders"]:
+            resolved = _resolve_folder_name(fname)
+            grant_folder_access_db(uid, resolved)
+            set_config(f"folder_time_{uid}_{resolved}", str(now))
+            grants[make_folder_pass_id(resolved)] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
+            if plan.get("includes_forward", True):
+                set_config(_folder_fwd_key(uid, resolved), "1")
+                grants[_folder_fwd_grant_key(resolved)] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
 
     save_user_grants(uid, grants)
     return expires_at
@@ -2311,7 +2314,7 @@ def folder_pass_menu(call):
         if has_any_folder_access(uid, f):
             kb.add(
                 telebot.types.InlineKeyboardButton(
-                    f"🔓 {f.upper()} ({vid_count} VID) — OPEN (DOWNLOAD/FWD)",
+                    f"🔓 {f.upper()} ({vid_count} VID) — DOWNLOAD / SHARE",
                     callback_data=f"fp_open_{f}",
                 )
             )
@@ -2346,13 +2349,22 @@ def _approve_user_plan(uid, pid):
     exp = grant_plan_access(uid, pid)
     pname = get_plan_display_name(pid)
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-    kb.add(telebot.types.InlineKeyboardButton("📥 DOWNLOAD", callback_data="quick_download"))
+
+    if is_folder_pass_id(pid) or is_folder_fwd_pass_id(pid):
+        fname = _resolve_folder_name(folder_from_pass_id(pid))
+        kb.add(telebot.types.InlineKeyboardButton(f"📥 DOWNLOAD / SHARE {fname.upper()}", callback_data=f"fp_open_{fname}"))
+        kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
+        note = "<b>📥 DOWNLOAD / SHARE button dabayein (10 videos aayengi, NEXT se baaki).</b>"
+    else:
+        kb.add(telebot.types.InlineKeyboardButton("📥 DOWNLOAD", callback_data="quick_download"))
+        note = "<b>📥 DOWNLOAD button dabayein (watch-only, forward/download band rahega).</b>"
+
     try:
         bot.send_message(
             uid,
             f"<b>🎊 {html.escape(pname)} APPROVED!</b>\n"
             f"<b>⏳ EXPIRY: {format_expiry_text(exp)}</b>\n"
-            "<b>📥 DOWNLOAD button dabayein (forward/download band rahega).</b>",
+            f"{note}",
             reply_markup=kb,
             parse_mode="HTML",
         )
