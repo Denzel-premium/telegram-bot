@@ -563,10 +563,21 @@ def has_pending_request(uid):
         return bool(get_config(f"pending_active_{uid}") == "1")
 
 
+def _build_admin_payment_kb(uid, pid):
+    kb = telebot.types.InlineKeyboardMarkup(row_width=3)
+    kb.add(
+        telebot.types.InlineKeyboardButton("✅ APPROVE", callback_data=f"adm_app_{uid}_{pid}"),
+        telebot.types.InlineKeyboardButton("❌ REJECT", callback_data=f"adm_rej_{uid}"),
+        telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"),
+    )
+    return kb
+
+
 def notify_admin_payment_request(uid, pid, file_id):
     if not ADMIN_ID:
         return
     price, _, _ = get_effective_plan_price(uid, pid)
+    kb = _build_admin_payment_kb(uid, pid)
     try:
         bot.send_photo(
             ADMIN_ID,
@@ -577,8 +588,10 @@ def notify_admin_payment_request(uid, pid, file_id):
                 f"<b>📦 PLAN:</b> <code>{html.escape(pid)}</code>\n"
                 f"<b>💰 PRICE:</b> ₹{html.escape(str(price))}\n\n"
                 f"<b>APPROVE:</b> <code>/approve {uid} {html.escape(pid)}</code>\n"
-                f"<b>REJECT:</b> <code>/reject {uid}</code>"
+                f"<b>REJECT:</b> <code>/reject {uid}</code>\n"
+                f"<b>REVOKE:</b> <code>/revoke {uid} {html.escape(pid)}</code>"
             ),
+            reply_markup=kb,
             parse_mode="HTML",
         )
     except Exception as e:
@@ -929,7 +942,7 @@ def quick_open_cb(call):
     user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
 
 
-# ================= PLANS & DEMO =================
+# ================= PLANS & DEMO (QR ABOVE, DEMO BELOW, NO BUY BUTTON ON DEMO) =================
 @bot.callback_query_handler(func=lambda c: c.data == "plans_menu")
 def plans_menu_cb(call):
     safe_answer_cb(call)
@@ -1001,26 +1014,19 @@ def _build_qr_payload(uid, pid, plan):
 
 
 def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan=None):
-    if plan is None:
-        plan = (load_plans() or {}).get(pid) or {}
-    pname = (plan.get("name") or pid).upper()
-    price, _, _ = get_effective_plan_price(uid, pid, plan)
-    has_next = len(demos or []) > 2
-
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     if not demo_opened:
         if demos:
             kb.add(telebot.types.InlineKeyboardButton("👁️ WATCH DEMO", callback_data=f"vip_next_{pid}_0"))
         kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
     else:
-        if has_next:
+        if len(demos or []) > 2:
             kb.add(
                 telebot.types.InlineKeyboardButton(
                     f"⏭️ NEXT DEMO ({next_idx + 1}/{len(demos)})",
                     callback_data=f"vip_next_{pid}_{next_idx}",
                 )
             )
-        kb.add(telebot.types.InlineKeyboardButton(f"💳 BUY {pname} • ₹{price}", callback_data=f"buy_plan_{pid}"))
 
     kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
     kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
@@ -1059,9 +1065,21 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if not demos:
         return
 
-    _clear_user_demos_only(chat_id, uid)
-    old_qr_id = user_qr_msg_id.pop((chat_id, uid, pid), None)
-    _delete_ids_quietly(chat_id, [old_message_id, old_qr_id])
+    # Purane demo videos/photos hatao, lekin QR card upar hi rakho
+    prev_demo_ids = user_demo_msg_ids.pop((chat_id, uid), [])
+    qr_mid = user_qr_msg_id.get((chat_id, uid, pid))
+    if not qr_mid:
+        _, qr_api, caption = _build_qr_payload(uid, pid, plan)
+        kb_qr = _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan=plan)
+        _delete_ids_quietly(chat_id, [old_message_id])
+        try:
+            qr_msg = bot.send_photo(chat_id, qr_api, caption=caption, reply_markup=kb_qr, parse_mode="HTML")
+        except Exception:
+            qr_msg = bot.send_message(chat_id, caption, reply_markup=kb_qr, parse_mode="HTML")
+        qr_mid = qr_msg.message_id
+        user_qr_msg_id[(chat_id, uid, pid)] = qr_mid
+
+    _delete_ids_quietly(chat_id, [m for m in prev_demo_ids if m != qr_mid])
 
     sec = get_demo_delete_seconds(pid)
     batch_size = 2
@@ -1101,6 +1119,7 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if sent_demo_ids:
         set_expiry(uid, sent_demo_ids, chat_id, time.time() + sec)
 
+    # Demo videos ke neeche clean navigation buttons (BUY button nahi)
     next_idx = (start_idx + batch_size) % total
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=next_idx, demo_opened=True, plan=plan)
     bar_msg = bot.send_message(
@@ -1111,7 +1130,6 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     )
 
     user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids) + [bar_msg.message_id]
-    user_qr_msg_id[(chat_id, uid, pid)] = bar_msg.message_id
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "view_plan_ONLINE_VIP_PLAN")
@@ -1250,6 +1268,110 @@ def folder_pass_menu(call):
 
     text = "<b>📁 FOLDER PASSES</b>\n<b>Apna folder chunein:</b>"
     _edit_or_replace_menu(msg.chat.id, msg.message_id, text, kb, getattr(msg, "content_type", None), msg=msg)
+
+
+# ================= ADMIN INLINE PAYMENT CALLBACKS =================
+def _approve_user_plan(uid, pid):
+    remove_pending(uid)
+    set_config(f"pending_active_{uid}", "0")
+    exp = grant_plan_access(uid, pid)
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(telebot.types.InlineKeyboardButton("📥 OPEN MY FILES", callback_data="quick_download"))
+    try:
+        bot.send_message(
+            uid,
+            f"<b>🎊 {html.escape(pid)} APPROVED!</b>\n<b>⏳ EXPIRY: {format_expiry_text(exp)}</b>\n<b>Neeche button se apni files open karein:</b>",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+    return exp
+
+
+def _reject_user_request(uid):
+    remove_pending(uid)
+    set_config(f"pending_active_{uid}", "0")
+    try:
+        bot.send_message(uid, "<b>❌ PAYMENT REQUEST REJECTED</b>", parse_mode="HTML")
+    except Exception:
+        pass
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_app_"))
+def adm_approve_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    payload = call.data.replace("adm_app_", "", 1)
+    uid_s, pid = payload.split("_", 1)
+    if not uid_s.isdigit():
+        safe_answer_cb(call, "Invalid user", alert=True)
+        return
+    uid = int(uid_s)
+    exp = _approve_user_plan(uid, pid)
+    safe_answer_cb(call, f"Approved {uid}")
+    try:
+        bot.edit_message_caption(
+            f"<b>✅ APPROVED {uid} ({html.escape(pid)})</b>\n<b>⏳ EXPIRY: {format_expiry_text(exp)}</b>",
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rej_"))
+def adm_reject_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    uid_s = call.data.replace("adm_rej_", "", 1).strip()
+    if not uid_s.isdigit():
+        safe_answer_cb(call, "Invalid user", alert=True)
+        return
+    uid = int(uid_s)
+    _reject_user_request(uid)
+    safe_answer_cb(call, f"Rejected {uid}")
+    try:
+        bot.edit_message_caption(
+            f"<b>❌ REJECTED {uid}</b>",
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rev_"))
+def adm_revoke_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    payload = call.data.replace("adm_rev_", "", 1)
+    uid_s, pid = payload.split("_", 1)
+    if not uid_s.isdigit():
+        safe_answer_cb(call, "Invalid user", alert=True)
+        return
+    uid = int(uid_s)
+    revoke_plan_access(uid, pid)
+    safe_answer_cb(call, f"Revoked {uid}")
+    try:
+        bot.send_message(uid, f"<b>⚠️ ACCESS REVOKED: {html.escape(pid)}</b>", parse_mode="HTML")
+    except Exception:
+        pass
+    try:
+        bot.edit_message_caption(
+            f"<b>🚫 REVOKED {html.escape(pid)} FOR {uid}</b>",
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
 
 
 # ================= CHANNEL AUTO SAVE =================
@@ -1789,8 +1911,10 @@ def requests_cmd(msg):
             caption=(
                 f"<b>📩 USER:</b> <code>{uid}</code> • <code>{html.escape(pid)}</code> • ₹{price}\n"
                 f"<b>APPROVE:</b> <code>/approve {uid} {html.escape(pid)}</code>\n"
-                f"<b>REJECT:</b> <code>/reject {uid}</code>"
+                f"<b>REJECT:</b> <code>/reject {uid}</code>\n"
+                f"<b>REVOKE:</b> <code>/revoke {uid} {html.escape(pid)}</code>"
             ),
+            reply_markup=_build_admin_payment_kb(uid, pid),
             parse_mode="HTML",
         )
 
@@ -1805,22 +1929,8 @@ def approve_cmd(msg):
         return
     uid = int(parts[1])
     pid = parts[2].strip() if len(parts) > 2 else (get_config(f"pending_type_{uid}") or "ONLINE_VIP_PLAN")
-    remove_pending(uid)
-    set_config(f"pending_active_{uid}", "0")
-    exp = grant_plan_access(uid, pid)
+    _approve_user_plan(uid, pid)
     bot.reply_to(msg, f"<b>✅ APPROVED {uid} ({html.escape(pid)})</b>", parse_mode="HTML")
-
-    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-    kb.add(telebot.types.InlineKeyboardButton("📥 OPEN MY FILES", callback_data="quick_download"))
-    try:
-        bot.send_message(
-            uid,
-            f"<b>🎊 {html.escape(pid)} APPROVED!</b>\n<b>⏳ EXPIRY: {format_expiry_text(exp)}</b>\n<b>Neeche button se apni files open karein:</b>",
-            reply_markup=kb,
-            parse_mode="HTML",
-        )
-    except Exception:
-        pass
 
 
 @bot.message_handler(commands=["reject"])
@@ -1832,13 +1942,8 @@ def reject_cmd(msg):
         bot.reply_to(msg, "<b>USAGE:</b> <code>/reject USER_ID</code>", parse_mode="HTML")
         return
     uid = int(parts[1])
-    remove_pending(uid)
-    set_config(f"pending_active_{uid}", "0")
+    _reject_user_request(uid)
     bot.reply_to(msg, f"<b>❌ REJECTED {uid}</b>", parse_mode="HTML")
-    try:
-        bot.send_message(uid, "<b>❌ PAYMENT REQUEST REJECTED</b>", parse_mode="HTML")
-    except Exception:
-        pass
 
 
 # ================= MEDIA & SCREENSHOT HANDLER =================
