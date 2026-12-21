@@ -292,6 +292,18 @@ def get_own_plan_demos(plan_id, plans=None):
         if d.get("file_id") or (d.get("text") or "").strip():
             out.append(d)
 
+    # Fallback: agar ONLINE_VIP_PLAN ya bundle me own demos nahi hain toh DB/bundle demos use karein
+    if not out and plan_id == BUNDLE_ID:
+        for sub_id in plan.get("included_plans") or ["ONLINE_VIP_PLAN"]:
+            sub_demos = get_own_plan_demos(sub_id, plans)
+            if sub_demos:
+                return sub_demos
+
+    if not out and plan_id == "ONLINE_VIP_PLAN":
+        fallback_vids = list(plan.get("videos") or []) or collect_all_db_videos()
+        for idx, fid in enumerate(fallback_vids[:4], start=1):
+            out.append({"file_id": fid, "type": "video", "text": f"VIP PREVIEW {idx}"})
+
     return out
 
 
@@ -667,10 +679,7 @@ def notify_admin_payment_request(uid, pid, file_id):
                 f"<b>📩 NEW PAYMENT SCREENSHOT</b>\n"
                 f"<b>👤 USER:</b> <code>{uid}</code>\n"
                 f"<b>📦 PLAN:</b> <code>{html.escape(pid)}</code>\n"
-                f"<b>💰 PRICE:</b> ₹{html.escape(str(price))}\n\n"
-                f"<b>APPROVE:</b> <code>/approve {uid} {html.escape(pid)}</code>\n"
-                f"<b>REJECT:</b> <code>/reject {uid}</code>\n"
-                f"<b>REVOKE:</b> <code>/revoke {uid} {html.escape(pid)}</code>"
+                f"<b>💰 PRICE:</b> ₹{html.escape(str(price))}"
             ),
             reply_markup=kb,
             parse_mode="HTML",
@@ -1235,7 +1244,30 @@ def _build_users_page(cat="all", page=0, force_reload=False):
         telebot.types.InlineKeyboardButton("🔍 FIND USER", callback_data="adm_find_user_btn"),
         telebot.types.InlineKeyboardButton("📊 PLAN STATS", callback_data="adm_plan_stats_btn"),
     )
+    kb.row(telebot.types.InlineKeyboardButton("🛠 ADMIN PANEL", callback_data="adm_panel_home"))
     return "\n".join(lines), kb
+
+
+def _build_admin_panel_menu():
+    rows = _build_admin_users_snapshot()
+    folders = get_cached_folders()
+    plans = load_plans()
+    text = (
+        f"<b>🛠 ADMIN CONTROL PANEL</b>\n"
+        f"• Total Users: <b>{len(rows)}</b> | Plans: <b>{len(plans)}</b> | Folders: <b>{len(folders)}</b>\n"
+        f"• Neeche buttons se users, plans, requests aur commands manage karein:"
+    )
+    kb = telebot.types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        telebot.types.InlineKeyboardButton("📋 USERS (7/PAGE)", callback_data="adm_users_all_0"),
+        telebot.types.InlineKeyboardButton("🔍 FIND USER", callback_data="adm_find_user_btn"),
+        telebot.types.InlineKeyboardButton("📊 PLAN STATS", callback_data="adm_plan_stats_btn"),
+        telebot.types.InlineKeyboardButton("📩 REQUESTS", callback_data="adm_panel_requests"),
+        telebot.types.InlineKeyboardButton("📦 PLANS LIST", callback_data="adm_panel_plans"),
+        telebot.types.InlineKeyboardButton("📂 FOLDERS", callback_data="adm_panel_folders"),
+    )
+    kb.row(telebot.types.InlineKeyboardButton("🔄 SYNC VIP VIDEOS", callback_data="adm_panel_sync"))
+    return text, kb
 
 
 # ================= USER INLINE MENU & START =================
@@ -1472,13 +1504,14 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
             kb.add(telebot.types.InlineKeyboardButton("👁️ WATCH DEMO", callback_data=f"vip_next_{pid}_0"))
         kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
     else:
-        if len(demos or []) > 2:
+        if len(demos or []) > 1:
             kb.add(
                 telebot.types.InlineKeyboardButton(
                     f"⏭️ NEXT DEMO ({next_idx + 1}/{len(demos)})",
                     callback_data=f"vip_next_{pid}_{next_idx}",
                 )
             )
+        kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
 
     kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
     kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
@@ -1538,7 +1571,7 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     _delete_ids_quietly(chat_id, [m for m in prev_demo_ids if m != qr_mid])
 
     sec = get_demo_delete_seconds(pid)
-    batch_size = 2
+    batch_size = min(2, len(demos))
     total = len(demos)
     start_idx = start_idx % total
 
@@ -1754,6 +1787,70 @@ def _reject_user_request(uid):
         pass
 
 
+@bot.callback_query_handler(func=lambda c: c.data == "adm_panel_home")
+def adm_panel_home_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    text, kb = _build_admin_panel_menu()
+    safe_answer_cb(call)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_panel_requests")
+def adm_panel_requests_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    safe_answer_cb(call)
+    requests_cmd(call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_panel_plans")
+def adm_panel_plans_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    plans = load_plans()
+    lines = ["<b>📦 ALL PLAN IDS & DEMOS</b>"]
+    for pid, p in plans.items():
+        vids = len(p.get("videos") or [])
+        demos = len(get_own_plan_demos(pid, plans))
+        lines.append(
+            f"• <code>{html.escape(pid)}</code> — <b>{html.escape(str(p.get('name') or pid))}</b> "
+            f"(₹{html.escape(str(p.get('price') or '0'))}, {int(p.get('days') or 0)}d, {vids} vids, {demos} demos)"
+        )
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.add(telebot.types.InlineKeyboardButton("🛠 BACK TO PANEL", callback_data="adm_panel_home"))
+    safe_answer_cb(call)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, "\n".join(lines), kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_panel_folders")
+def adm_panel_folders_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    data = get_cached_folders()
+    lines = ["<b>📂 FOLDERS</b>"]
+    for f in data:
+        lines.append(f"• <code>{html.escape(f)}</code> ({len(get_cached_folder_videos(f))} vids) • ₹{get_config(f'folder_price_{f}') or '49'}")
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.add(telebot.types.InlineKeyboardButton("🛠 BACK TO PANEL", callback_data="adm_panel_home"))
+    safe_answer_cb(call)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, "\n".join(lines), kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_panel_sync")
+def adm_panel_sync_cb(call):
+    if not is_admin(call.from_user.id):
+        safe_answer_cb(call, "Admin only", alert=True)
+        return
+    seed_existing_videos_and_folders_into_plans()
+    cnt = len(load_plans().get("ONLINE_VIP_PLAN", {}).get("videos") or [])
+    safe_answer_cb(call, f"Synced! VIP videos: {cnt}", alert=True)
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_app_"))
 def adm_approve_cb(call):
     if not is_admin(call.from_user.id):
@@ -1806,7 +1903,7 @@ def adm_reject_cb(call):
     )
     try:
         bot.edit_message_caption(
-            f"<b>❌ REJECTED {uid}</b>\n<b>Plan:</b> <code>{html.escape(pid)}</code>\n<b>Galti se reject hua ho ya update karna ho toh niche click karein:</b>",
+            f"<b>❌ REJECTED {uid}</b>\n<b>Plan:</b> <code>{html.escape(pid)}</code>",
             call.message.chat.id,
             call.message.message_id,
             reply_markup=kb_fix,
@@ -1994,52 +2091,13 @@ def auto_save_channel(msg):
         save_plans(plans)
 
 
-# ================= ADMIN PANEL (COMMANDS ONLY) =================
+# ================= ADMIN PANEL (BUTTONS + COMMANDS) =================
 @bot.message_handler(commands=["admin"])
 def admin_panel(msg):
     if not is_admin(msg.from_user.id):
         return
-    txt = (
-        "<b>🛠 ADMIN PANEL (COMMAND MODE)</b>\n\n"
-        "<b>📊 STATS & USERS</b>\n"
-        "• <code>/stats</code>\n"
-        "• <code>/planstats</code>\n"
-        "• <code>/users [all|vip|folder|both|none] [page]</code>\n"
-        "• <code>/finduser USER_ID_OR_@USERNAME</code>\n\n"
-        "<b>💳 PAYMENTS & ACCESS</b>\n"
-        "• <code>/requests</code>\n"
-        "• <code>/approve USER_ID [PLAN_ID]</code>\n"
-        "• <code>/reject USER_ID</code>\n"
-        "• <code>/revoke USER_ID [PLAN_ID|ALL]</code>\n\n"
-        "<b>📦 PLANS, BUNDLES & EXPIRY</b>\n"
-        "• <code>/plans</code> (sab PLAN_ID aur demo counts)\n"
-        "• <code>/addplan ID|Name|Price|Days|UPI</code>\n"
-        "• <code>/setplanname PLAN_ID NEW_NAME</code>\n"
-        "• <code>/setplanstext HEADER_TEXT</code>\n"
-        "• <code>/setvideocount PLAN_ID NUMBER|AUTO</code>\n"
-        "• <code>/addplanfolder PLAN_ID FOLDER_NAME</code>\n"
-        "• <code>/removeplanfolder PLAN_ID FOLDER_NAME|ALL</code>\n"
-        "• <code>/planvideos PLAN_ID</code> | <code>/removeplanvideo PLAN_ID INDEX|LAST|ALL</code>\n"
-        "• <code>/syncplanvideos</code>\n"
-        "• <code>/setexpiry PLAN_ID DAYS</code>\n"
-        "• <code>/setrenew PLAN_ID RENEW_PRICE WINDOW_DAYS</code>\n"
-        "• <code>/toggleplanmeta PLAN_ID videos|folders</code>\n\n"
-        "<b>🎬 DEMOS & AUTO-DELETE</b>\n"
-        "• <code>/demos PLAN_ID</code> | <code>/deldemo PLAN_ID INDEX|LAST|ALL</code>\n"
-        "• <code>/setdemo PLAN_ID</code> (phir video/photo + caption bhejein)\n"
-        "• <code>/addplanvideo PLAN_ID</code> (phir videos bhejein)\n"
-        "• <code>/setdemoexpiry [PLAN_ID] SECONDS</code>\n\n"
-        "<b>📂 FOLDERS & CHANNEL</b>\n"
-        "• <code>/setfolder NAME</code> | <code>/setchannelfolder NAME</code>\n"
-        "• <code>/folders</code> | <code>/foldervideos FOLDER</code> | <code>/setfolderprice FOLDER PRICE</code>\n"
-        "• <code>/delfolder NAME</code> | <code>/delvideo INDEX|LAST|ALL [FOLDER_NAME]</code>\n\n"
-        "<b>🎨 BRANDING & OFFERS</b>\n"
-        "• <code>/setstart TEXT</code> | <code>/setimage</code>\n"
-        "• <code>/setprice AMOUNT</code> | <code>/setupi UPI_ID</code>\n"
-        "• <code>/setpasstext TEXT</code> | <code>/setvideotext TEXT</code>\n"
-        "• <code>/offer TEXT</code> | <code>/sendoffer</code> | <code>/broadcast TEXT</code>"
-    )
-    bot.send_message(msg.chat.id, txt, parse_mode="HTML")
+    text, kb = _build_admin_panel_menu()
+    bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
 
 
 @bot.message_handler(commands=["plans", "planids"])
