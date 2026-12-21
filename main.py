@@ -20,6 +20,7 @@ user_pending_folder = {}
 user_qr_msg_id = {}         # {(chat_id, uid, pid): message_id}
 user_demo_msg_ids = {}      # {(chat_id, uid): [message_ids]}
 user_start_msg_ids = {}     # {(chat_id, uid): [message_ids]}
+user_files_end_msg_id = {}  # {(chat_id, uid): message_id}
 all_user_ids = set()
 channel_folder = "DEFAULT"
 
@@ -66,7 +67,7 @@ def default_plans():
         "ONLINE_VIP_PLAN": {
             "name": vip_name,
             "price": base_price,
-            "days": vip_days,  # 0 = LIFETIME
+            "days": vip_days,
             "folders": [],
             "videos": [],
             "display_video_count": None,
@@ -632,6 +633,12 @@ def _clear_user_demo_and_qr(chat_id, uid, keep_qr_msg_id=None):
     _clear_user_qr_only(chat_id, uid, keep_msg_id=keep_qr_msg_id)
 
 
+def _clear_user_files_end_bar(chat_id, uid, keep_msg_id=None):
+    mid = user_files_end_msg_id.pop((chat_id, uid), None)
+    if mid and mid != keep_msg_id:
+        _delete_ids_quietly(chat_id, [mid])
+
+
 def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=None, msg=None):
     if msg is not None and _is_photo_message(msg):
         try:
@@ -825,13 +832,14 @@ def go_home_cb(call):
     chat_id = msg.chat.id
 
     _clear_user_demo_and_qr(chat_id, uid)
+    _clear_user_files_end_bar(chat_id, uid, keep_msg_id=msg.message_id)
     _clear_user_start_messages(chat_id, uid, keep_msg_id=msg.message_id)
     _delete_ids_quietly(chat_id, [msg.message_id])
 
     send_start_response(chat_id, uid=uid)
 
 
-# ================= USER DOWNLOAD (FILE/FOLDER BUTTONS ONLY — NO SPAM) =================
+# ================= USER DOWNLOAD (ONLY FILES + BACK TO MENU) =================
 def _build_unlocked_files_markup(uid):
     unlocked_folders = get_user_accessible_folders(uid)
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
@@ -845,9 +853,7 @@ def _build_unlocked_files_markup(uid):
         )
     if not unlocked_folders:
         kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="paid_main"))
-    kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
-    kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
-    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+    kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
     return kb, len(unlocked_folders)
 
 
@@ -859,6 +865,7 @@ def quick_download_cb(call):
     chat_id = msg.chat.id
 
     _clear_user_demo_and_qr(chat_id, uid, keep_qr_msg_id=msg.message_id)
+    _clear_user_files_end_bar(chat_id, uid, keep_msg_id=msg.message_id)
     _clear_user_start_messages(chat_id, uid, keep_msg_id=msg.message_id)
 
     kb, count = _build_unlocked_files_markup(uid)
@@ -873,29 +880,53 @@ def quick_download_cb(call):
 @bot.callback_query_handler(func=lambda c: c.data.startswith("quick_open_"))
 def quick_open_cb(call):
     uid = call.from_user.id
+    msg = call.message
+    chat_id = msg.chat.id
     folder = _resolve_folder_name(call.data.replace("quick_open_", "", 1).strip())
     if not has_any_folder_access(uid, folder):
         safe_answer_cb(call, "Locked / Expired", alert=True)
         return
     safe_answer_cb(call, f"Sending {folder}...")
+
+    _clear_user_files_end_bar(chat_id, uid)
+
     vids = get_videos(folder) or []
     if not vids:
-        bot.send_message(call.message.chat.id, f"<b>📂 {html.escape(folder.upper())} ME ABHI KOI VIDEO NAHI HAI.</b>", parse_mode="HTML")
+        kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+        kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+        m = bot.send_message(
+            chat_id,
+            f"<b>📂 {html.escape(folder.upper())} ME ABHI KOI VIDEO NAHI HAI.</b>",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        user_files_end_msg_id[(chat_id, uid)] = m.message_id
         return
+
     cap = get_video_caption_html(f"{folder} • Auto-delete 25m")
     sent_ids = []
     for v in vids:
         fid = v["file_id"] if isinstance(v, dict) else v
         try:
-            m = bot.send_video(call.message.chat.id, fid, caption=cap, parse_mode="HTML", protect_content=True)
+            m = bot.send_video(chat_id, fid, caption=cap, parse_mode="HTML", protect_content=True)
             sent_ids.append(m.message_id)
         except Exception:
             pass
     if sent_ids:
-        set_expiry(uid, sent_ids, call.message.chat.id, time.time() + 1500)
+        set_expiry(uid, sent_ids, chat_id, time.time() + 1500)
+
+    kb_back = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb_back.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+    end_msg = bot.send_message(
+        chat_id,
+        f"<b>✅ {html.escape(folder.upper())} VIDEOS SENT.</b>",
+        reply_markup=kb_back,
+        parse_mode="HTML",
+    )
+    user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
 
 
-# ================= PLANS & DEMO (BUTTONS) =================
+# ================= PLANS & DEMO (IN-PLACE TRANSITIONS) =================
 @bot.callback_query_handler(func=lambda c: c.data == "plans_menu")
 def plans_menu_cb(call):
     safe_answer_cb(call)
@@ -904,6 +935,7 @@ def plans_menu_cb(call):
     chat_id = msg.chat.id
 
     _clear_user_demo_and_qr(chat_id, uid, keep_qr_msg_id=msg.message_id)
+    _clear_user_files_end_bar(chat_id, uid, keep_msg_id=msg.message_id)
     _clear_user_start_messages(chat_id, uid, keep_msg_id=msg.message_id)
 
     plans = load_plans()
@@ -992,7 +1024,7 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
     return kb
 
 
-def send_plan_card_with_qr(chat_id, uid, pid, old_message_id=None):
+def send_plan_card_with_qr(chat_id, uid, pid, old_message_id=None, old_msg=None):
     plans = load_plans()
     plan = plans.get(pid)
     if not plan:
@@ -1002,19 +1034,39 @@ def send_plan_card_with_qr(chat_id, uid, pid, old_message_id=None):
     _, qr_api, caption = _build_qr_payload(uid, pid, plan)
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan=plan)
 
-    # Glitch-free order: pehle purane demos + QR + old card delete, phir naya QR bhejo
+    # Pehle demo videos/photos + bar hatao, phir QR ko wahi card/message me replace karo
     _clear_user_demos_only(chat_id, uid)
     old_qr_id = user_qr_msg_id.pop((chat_id, uid, pid), None)
-    _delete_ids_quietly(chat_id, [old_message_id, old_qr_id])
 
-    try:
-        m = bot.send_photo(chat_id, qr_api, caption=caption, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        m = bot.send_message(chat_id, caption, reply_markup=kb, parse_mode="HTML")
-    user_qr_msg_id[(chat_id, uid, pid)] = m.message_id
+    target_mid = old_message_id or old_qr_id
+    replaced = False
+    if target_mid and _is_photo_message(old_msg):
+        try:
+            bot.edit_message_media(
+                media=telebot.types.InputMediaPhoto(qr_api, caption=caption, parse_mode="HTML"),
+                chat_id=chat_id,
+                message_id=target_mid,
+                reply_markup=kb,
+            )
+            replaced = True
+        except Exception:
+            replaced = False
+
+    if not replaced:
+        _delete_ids_quietly(chat_id, [old_message_id, old_qr_id])
+        try:
+            m = bot.send_photo(chat_id, qr_api, caption=caption, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            m = bot.send_message(chat_id, caption, reply_markup=kb, parse_mode="HTML")
+        target_mid = m.message_id
+    else:
+        if old_qr_id and old_qr_id != target_mid:
+            _delete_ids_quietly(chat_id, [old_qr_id])
+
+    user_qr_msg_id[(chat_id, uid, pid)] = target_mid
 
 
-def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=None):
+def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=None, old_msg=None):
     plans = load_plans()
     plan = plans.get(pid)
     if not plan:
@@ -1024,11 +1076,10 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if not demos:
         return
 
-    # Glitch-free order: pehle purana demo batch/bar hatao
-    _clear_user_demos_only(chat_id, uid)
-    qr_id = user_qr_msg_id.get((chat_id, uid, pid))
-    if old_message_id and old_message_id != qr_id:
-        _delete_ids_quietly(chat_id, [old_message_id])
+    # Purane demo media messages hatao (lekin card/bar message ko in-place update karenge)
+    prev_demo_ids = user_demo_msg_ids.pop((chat_id, uid), [])
+    card_mid = old_message_id or user_qr_msg_id.get((chat_id, uid, pid))
+    _delete_ids_quietly(chat_id, [m for m in prev_demo_ids if m != card_mid])
 
     sec = get_demo_delete_seconds(pid)
     batch_size = 2
@@ -1065,25 +1116,35 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if sent_demo_ids:
         set_expiry(uid, sent_demo_ids, chat_id, time.time() + sec)
 
-    user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids)
-
-    if not qr_id:
-        _, qr_api, caption = _build_qr_payload(uid, pid, plan)
-        try:
-            qm = bot.send_photo(chat_id, qr_api, caption=caption, parse_mode="HTML")
-            user_qr_msg_id[(chat_id, uid, pid)] = qm.message_id
-        except Exception:
-            pass
-
     next_idx = (start_idx + batch_size) % total
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=next_idx, demo_opened=True, plan=plan)
-    bar_msg = bot.send_message(
-        chat_id,
-        f"<b>🎬 {(plan.get('name') or pid).upper()} DEMOS ({start_idx + 1}/{total})</b>",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
-    user_demo_msg_ids[(chat_id, uid)].append(bar_msg.message_id)
+    bar_text = f"<b>🎬 {(plan.get('name') or pid).upper()} DEMOS ({start_idx + 1}/{total})</b>"
+
+    # Wahi message me in-place update karo (naya bar niche spawn nahi hoga)
+    updated_in_place = False
+    if card_mid:
+        if _is_photo_message(old_msg):
+            try:
+                bot.edit_message_caption(bar_text, chat_id, card_mid, reply_markup=kb, parse_mode="HTML")
+                updated_in_place = True
+            except Exception:
+                updated_in_place = False
+        if not updated_in_place:
+            try:
+                bot.edit_message_text(bar_text, chat_id, card_mid, reply_markup=kb, parse_mode="HTML")
+                updated_in_place = True
+            except Exception:
+                updated_in_place = False
+
+    if updated_in_place:
+        user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids)
+        user_qr_msg_id[(chat_id, uid, pid)] = card_mid
+    else:
+        if card_mid:
+            _delete_ids_quietly(chat_id, [card_mid])
+        bar_msg = bot.send_message(chat_id, bar_text, reply_markup=kb, parse_mode="HTML")
+        user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids) + [bar_msg.message_id]
+        user_qr_msg_id[(chat_id, uid, pid)] = bar_msg.message_id
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "view_plan_ONLINE_VIP_PLAN")
@@ -1094,6 +1155,7 @@ def view_vip_direct_cb(call):
         uid=call.from_user.id,
         pid="ONLINE_VIP_PLAN",
         old_message_id=call.message.message_id,
+        old_msg=call.message,
     )
 
 
@@ -1112,6 +1174,7 @@ def vip_next_demo_cb(call):
         pid=pid,
         start_idx=idx,
         old_message_id=call.message.message_id,
+        old_msg=call.message,
     )
 
 
@@ -1128,6 +1191,7 @@ def view_plan_cb(call):
     uid = call.from_user.id
     msg = call.message
     _clear_user_demo_and_qr(msg.chat.id, uid, keep_qr_msg_id=msg.message_id)
+    _clear_user_files_end_bar(msg.chat.id, uid, keep_msg_id=msg.message_id)
 
     price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
     days = int(plan.get("days") or 0)
@@ -1169,6 +1233,7 @@ def buy_plan_cb(call):
         uid=call.from_user.id,
         pid=pid,
         old_message_id=call.message.message_id,
+        old_msg=call.message,
     )
 
 
@@ -1198,6 +1263,7 @@ def folder_pass_menu(call):
     uid = call.from_user.id
     msg = call.message
     _clear_user_demo_and_qr(msg.chat.id, uid, keep_qr_msg_id=msg.message_id)
+    _clear_user_files_end_bar(msg.chat.id, uid, keep_msg_id=msg.message_id)
     _clear_user_start_messages(msg.chat.id, uid, keep_msg_id=msg.message_id)
 
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
@@ -1890,8 +1956,7 @@ def reply_download_btn(msg):
 
     if not unlocked:
         kb_empty = telebot.types.InlineKeyboardMarkup(row_width=1)
-        kb_empty.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
-        kb_empty.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
+        kb_empty.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
         bot.send_message(
             msg.chat.id,
             "<b>❌ KOI ACTIVE PLAN YA UNLOCKED FILE NAHI HAI.</b>",
@@ -1914,7 +1979,7 @@ def reply_download_btn(msg):
                 callback_data=f"quick_open_{f}",
             )
         )
-    kb_inline.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+    kb_inline.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
     bot.send_message(msg.chat.id, "<b>📥 YOUR FILES / FOLDERS:</b>", reply_markup=kb_reply, parse_mode="HTML")
     bot.send_message(msg.chat.id, "<b>Kisi bhi file/folder par tap karein:</b>", reply_markup=kb_inline, parse_mode="HTML")
