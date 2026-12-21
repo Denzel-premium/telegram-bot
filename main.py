@@ -864,8 +864,8 @@ def quick_download_cb(call):
     msg = call.message
     chat_id = msg.chat.id
 
-    _clear_user_demo_and_qr(chat_id, uid, keep_qr_msg_id=msg.message_id)
-    _clear_user_files_end_bar(chat_id, uid, keep_msg_id=msg.message_id)
+    _clear_user_demo_and_qr(chat_id, uid)
+    _clear_user_files_end_bar(chat_id, uid)
     _clear_user_start_messages(chat_id, uid, keep_msg_id=msg.message_id)
 
     kb, count = _build_unlocked_files_markup(uid)
@@ -874,7 +874,10 @@ def quick_download_cb(call):
         if count
         else "<b>❌ KOI ACTIVE PLAN YA UNLOCKED FILE NAHI HAI.</b>"
     )
-    _edit_or_replace_menu(chat_id, msg.message_id, text, kb, getattr(msg, "content_type", None), msg=msg)
+
+    _delete_ids_quietly(chat_id, [msg.message_id])
+    m = bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
+    user_files_end_msg_id[(chat_id, uid)] = m.message_id
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("quick_open_"))
@@ -926,7 +929,7 @@ def quick_open_cb(call):
     user_files_end_msg_id[(chat_id, uid)] = end_msg.message_id
 
 
-# ================= PLANS & DEMO (IN-PLACE TRANSITIONS) =================
+# ================= PLANS & DEMO =================
 @bot.callback_query_handler(func=lambda c: c.data == "plans_menu")
 def plans_menu_cb(call):
     safe_answer_cb(call)
@@ -1002,6 +1005,7 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
         plan = (load_plans() or {}).get(pid) or {}
     pname = (plan.get("name") or pid).upper()
     price, _, _ = get_effective_plan_price(uid, pid, plan)
+    has_next = len(demos or []) > 2
 
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     if not demo_opened:
@@ -1009,14 +1013,14 @@ def _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan
             kb.add(telebot.types.InlineKeyboardButton("👁️ WATCH DEMO", callback_data=f"vip_next_{pid}_0"))
         kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
     else:
-        kb.add(telebot.types.InlineKeyboardButton(f"💳 BUY {pname} • ₹{price}", callback_data=f"buy_plan_{pid}"))
-        if len(demos) > 1:
+        if has_next:
             kb.add(
                 telebot.types.InlineKeyboardButton(
                     f"⏭️ NEXT DEMO ({next_idx + 1}/{len(demos)})",
                     callback_data=f"vip_next_{pid}_{next_idx}",
                 )
             )
+        kb.add(telebot.types.InlineKeyboardButton(f"💳 BUY {pname} • ₹{price}", callback_data=f"buy_plan_{pid}"))
 
     kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
     kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
@@ -1034,36 +1038,15 @@ def send_plan_card_with_qr(chat_id, uid, pid, old_message_id=None, old_msg=None)
     _, qr_api, caption = _build_qr_payload(uid, pid, plan)
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=0, demo_opened=False, plan=plan)
 
-    # Pehle demo videos/photos + bar hatao, phir QR ko wahi card/message me replace karo
     _clear_user_demos_only(chat_id, uid)
     old_qr_id = user_qr_msg_id.pop((chat_id, uid, pid), None)
+    _delete_ids_quietly(chat_id, [old_message_id, old_qr_id])
 
-    target_mid = old_message_id or old_qr_id
-    replaced = False
-    if target_mid and _is_photo_message(old_msg):
-        try:
-            bot.edit_message_media(
-                media=telebot.types.InputMediaPhoto(qr_api, caption=caption, parse_mode="HTML"),
-                chat_id=chat_id,
-                message_id=target_mid,
-                reply_markup=kb,
-            )
-            replaced = True
-        except Exception:
-            replaced = False
-
-    if not replaced:
-        _delete_ids_quietly(chat_id, [old_message_id, old_qr_id])
-        try:
-            m = bot.send_photo(chat_id, qr_api, caption=caption, reply_markup=kb, parse_mode="HTML")
-        except Exception:
-            m = bot.send_message(chat_id, caption, reply_markup=kb, parse_mode="HTML")
-        target_mid = m.message_id
-    else:
-        if old_qr_id and old_qr_id != target_mid:
-            _delete_ids_quietly(chat_id, [old_qr_id])
-
-    user_qr_msg_id[(chat_id, uid, pid)] = target_mid
+    try:
+        m = bot.send_photo(chat_id, qr_api, caption=caption, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        m = bot.send_message(chat_id, caption, reply_markup=kb, parse_mode="HTML")
+    user_qr_msg_id[(chat_id, uid, pid)] = m.message_id
 
 
 def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=None, old_msg=None):
@@ -1076,10 +1059,9 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     if not demos:
         return
 
-    # Purane demo media messages hatao (lekin card/bar message ko in-place update karenge)
-    prev_demo_ids = user_demo_msg_ids.pop((chat_id, uid), [])
-    card_mid = old_message_id or user_qr_msg_id.get((chat_id, uid, pid))
-    _delete_ids_quietly(chat_id, [m for m in prev_demo_ids if m != card_mid])
+    _clear_user_demos_only(chat_id, uid)
+    old_qr_id = user_qr_msg_id.pop((chat_id, uid, pid), None)
+    _delete_ids_quietly(chat_id, [old_message_id, old_qr_id])
 
     sec = get_demo_delete_seconds(pid)
     batch_size = 2
@@ -1091,7 +1073,10 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
     for offset in range(batch_size):
         d = demos[(start_idx + offset) % total]
         batch_demos.append(d)
-        cap = f"<b>{html.escape(d.get('text') or f'DEMO {((start_idx + offset) % total) + 1}/{total}')}</b>\n<b>Auto-delete: {sec}s</b>"
+        cap = (
+            f"<b>{html.escape(d.get('text') or f'DEMO {((start_idx + offset) % total) + 1}/{total}')}</b>\n"
+            f"<b>Auto-delete: {sec}s</b>"
+        )
         if d.get("type") == "video" and d.get("file_id"):
             media_group.append(telebot.types.InputMediaVideo(d["file_id"], caption=cap, parse_mode="HTML"))
         elif d.get("type") == "photo" and d.get("file_id"):
@@ -1118,33 +1103,15 @@ def send_plan_demo_batch_only(chat_id, uid, pid, start_idx=0, old_message_id=Non
 
     next_idx = (start_idx + batch_size) % total
     kb = _build_plan_card_markup(uid, pid, demos, next_idx=next_idx, demo_opened=True, plan=plan)
-    bar_text = f"<b>🎬 {(plan.get('name') or pid).upper()} DEMOS ({start_idx + 1}/{total})</b>"
+    bar_msg = bot.send_message(
+        chat_id,
+        f"<b>🎬 {(plan.get('name') or pid).upper()} DEMOS ({start_idx + 1}/{total})</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
-    # Wahi message me in-place update karo (naya bar niche spawn nahi hoga)
-    updated_in_place = False
-    if card_mid:
-        if _is_photo_message(old_msg):
-            try:
-                bot.edit_message_caption(bar_text, chat_id, card_mid, reply_markup=kb, parse_mode="HTML")
-                updated_in_place = True
-            except Exception:
-                updated_in_place = False
-        if not updated_in_place:
-            try:
-                bot.edit_message_text(bar_text, chat_id, card_mid, reply_markup=kb, parse_mode="HTML")
-                updated_in_place = True
-            except Exception:
-                updated_in_place = False
-
-    if updated_in_place:
-        user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids)
-        user_qr_msg_id[(chat_id, uid, pid)] = card_mid
-    else:
-        if card_mid:
-            _delete_ids_quietly(chat_id, [card_mid])
-        bar_msg = bot.send_message(chat_id, bar_text, reply_markup=kb, parse_mode="HTML")
-        user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids) + [bar_msg.message_id]
-        user_qr_msg_id[(chat_id, uid, pid)] = bar_msg.message_id
+    user_demo_msg_ids[(chat_id, uid)] = list(sent_demo_ids) + [bar_msg.message_id]
+    user_qr_msg_id[(chat_id, uid, pid)] = bar_msg.message_id
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "view_plan_ONLINE_VIP_PLAN")
@@ -1845,7 +1812,6 @@ def approve_cmd(msg):
 
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     kb.add(telebot.types.InlineKeyboardButton("📥 OPEN MY FILES", callback_data="quick_download"))
-    kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
     try:
         bot.send_message(
             uid,
