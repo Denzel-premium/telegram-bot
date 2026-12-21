@@ -799,38 +799,6 @@ def _is_grant_record_valid(info, now):
     return True
 
 
-def expand_plan_targets(plan_id, plans=None, seen=None):
-    if plans is None:
-        plans = load_plans()
-    if seen is None:
-        seen = set()
-    if plan_id in seen:
-        return {"plans": set(), "folders": set(), "videos": []}
-    seen.add(plan_id)
-
-    plan = plans.get(plan_id, {})
-    target_plans = {plan_id}
-    target_folders = set(plan.get("folders") or [])
-    target_videos = list(plan.get("videos") or [])
-
-    if is_premium_plan_id(plan_id) or plan.get("is_bundle"):
-        if plan.get("includes_all_videos", True):
-            target_videos.extend(collect_all_db_videos())
-        for sub_id in (plan.get("included_plans") or []):
-            if sub_id == "ONLINE_VIP_PLAN" and not plan.get("allow_vip_inside"):
-                continue
-            sub = expand_plan_targets(sub_id, plans, seen)
-            target_plans.update(sub["plans"])
-            target_folders.update(sub["folders"])
-            target_videos.extend(sub["videos"])
-
-    return {
-        "plans": target_plans,
-        "folders": target_folders,
-        "videos": list(dict.fromkeys(target_videos)),
-    }
-
-
 def get_active_grants(uid, now=None):
     if now is None:
         now = time.time()
@@ -870,15 +838,7 @@ def can_user_forward_folder(uid, folder, now=None):
     return False
 
 
-def has_any_forward_pass(uid, now=None):
-    if is_admin(uid):
-        return True
-    active = get_active_grants(uid, now)
-    return any(is_folder_fwd_pass_id(k) for k in active)
-
-
 def has_vip_download_access(uid, now=None):
-    """Isolated Main VIP / Download Videos access (never merged with Folder Passes)."""
     if is_admin(uid):
         return True
     if now is None:
@@ -909,7 +869,6 @@ def is_plan_active(uid, plan_id, now=None):
     return plan_id in active
 
 
-# STRICT LOCK: Non-admin users ONLY unlock folders via active folder passes
 def has_any_folder_access(uid, folder, now=None):
     if is_admin(uid):
         return True
@@ -927,13 +886,6 @@ def has_any_folder_access(uid, folder, now=None):
         _folder_fwd_grant_key(folder),
     }
     return any(k in active for k in pass_keys)
-
-
-def get_user_accessible_folders(uid, now=None):
-    all_folders = get_cached_folders()
-    if is_admin(uid):
-        return all_folders
-    return [f for f in all_folders if has_any_folder_access(uid, f, now)]
 
 
 def get_effective_plan_price(uid, plan_id, plan=None):
@@ -974,7 +926,6 @@ def get_video_caption_html(extra_note=""):
 
 
 def grant_folder_pass_full_access(uid, folder):
-    """Grants full forward/save pass for a single folder only (not merged into Download)."""
     uid = int(uid)
     now = time.time()
     resolved = _resolve_folder_name(folder)
@@ -1091,10 +1042,6 @@ def revoke_plan_access(uid, plan_id="ALL"):
         set_config(f"vip_time_{uid}", "None")
         set_config(f"vip_viewer_{uid}", "0")
     save_user_grants(uid, grants)
-
-
-def has_pending_request(uid):
-    return _has_real_pending_request(uid)
 
 
 def _primary_admin_id():
@@ -1254,6 +1201,82 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
         bot.edit_message_reply_markup(chat_id, message_id, reply_markup=reply_markup)
     except Exception:
         bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+
+
+# ================= USER MESSAGE BUILDERS (CONTEXT-SPECIFIC) =================
+def build_screenshot_received_message(uid, pid, already_pending=False):
+    """Used ONLY when the user sends a payment screenshot photo."""
+    pname = get_plan_display_name(pid)
+    price, _, _ = get_effective_plan_price(uid, pid)
+
+    if is_folder_pass_id(pid) or is_folder_fwd_pass_id(pid):
+        fname = folder_from_pass_id(pid)
+        access_line = (
+            f"<b>Verify hote hi {html.escape(fname)} folder ka Forward &amp; Gallery Save pass unlock ho jayega.</b>"
+        )
+    else:
+        access_line = f"<b>Verify hote hi {html.escape(pname)} ka access mil jayega.</b>"
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(telebot.types.InlineKeyboardButton("🏠 MAIN MENU", callback_data="go_home"))
+
+    if already_pending:
+        text = (
+            "<b>⏳ AAPKA SCREENSHOT PEHLE SE REVIEW ME HAI</b>\n"
+            f"<b>📦 {html.escape(pname)} • ₹{html.escape(str(price))}</b>\n"
+            "<b>Admin check kar raha hai, dubara screenshot na bhejein.</b>"
+        )
+    else:
+        text = (
+            "<b>📩 SCREENSHOT RECEIVED</b>\n"
+            f"<b>📦 {html.escape(pname)} • ₹{html.escape(str(price))}</b>\n"
+            "<b>Request under review hai — admin check kar raha hai.</b>\n"
+            f"{access_line}"
+        )
+    return text, kb
+
+
+def build_access_choice_message(uid, pid="ONLINE_VIP_PLAN", folder=None):
+    """Choice-based locked prompt: folder pass vs plans/bundles vs screenshot."""
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+
+    if folder:
+        fname = _resolve_folder_name(folder)
+        idx = _folder_index(fname)
+        fprice = get_folder_pass_price(fname, "49")
+        text = (
+            "<b>🔒 FOLDER LOCKED — CHOICE CHUNEIN</b>\n"
+            f"<b>📂 Folder:</b> {html.escape(fname)} • <b>Pass: ₹{html.escape(str(fprice))}</b>\n"
+            "<b>Aapko kya chahiye? Neeche se option chunein:</b>"
+        )
+        if idx >= 0:
+            kb.add(
+                telebot.types.InlineKeyboardButton(
+                    f"📂 BUY {fname} PASS (₹{fprice})",
+                    callback_data=f"fp_buy_{idx}",
+                )
+            )
+        kb.add(
+            telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"),
+            telebot.types.InlineKeyboardButton("📥 TRY DOWNLOAD / VIP", callback_data="quick_download"),
+            telebot.types.InlineKeyboardButton("🏠 MAIN MENU", callback_data="go_home"),
+        )
+        return text, kb
+
+    pname = get_plan_display_name(pid)
+    price, _, _ = get_effective_plan_price(uid, pid)
+    text = (
+        "<b>🔒 ACCESS REQUIRED — CHOICE CHUNEIN</b>\n"
+        f"<b>📦 {html.escape(pname)} • ₹{html.escape(str(price))}</b>\n"
+        "<b>Aage badhne ke liye neeche se option chunein:</b>"
+    )
+    kb.add(
+        telebot.types.InlineKeyboardButton("💳 I HAVE PAID (SCREENSHOT)", callback_data="dl_i_have_paid"),
+        telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"),
+        telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="fp_menu"),
+        telebot.types.InlineKeyboardButton("🏠 MAIN MENU", callback_data="go_home"),
+    )
+    return text, kb
 
 
 # ================= SAFE STARTUP SYNC & EXPIRY WORKER =================
@@ -2186,11 +2209,8 @@ def _build_vip_categories_markup():
 
 def _send_vip_category_batch(chat_id, uid, cat_idx=0, offset=0):
     if not has_vip_download_access(uid):
-        bot.send_message(
-            chat_id,
-            f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} access nahi hai. Payment screenshot bhejein.</b>",
-            parse_mode="HTML",
-        )
+        text, kb = build_access_choice_message(uid, "ONLINE_VIP_PLAN")
+        bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
         return
 
     cats = _get_vip_download_categories()
@@ -2256,7 +2276,8 @@ def vip_cat_menu_cb(call):
     safe_answer_cb(call)
     uid = call.from_user.id
     if not has_vip_download_access(uid):
-        bot.send_message(call.message.chat.id, f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} access nahi hai.</b>", parse_mode="HTML")
+        text, kb = build_access_choice_message(uid, "ONLINE_VIP_PLAN")
+        bot.send_message(call.message.chat.id, text, reply_markup=kb, parse_mode="HTML")
         return
     kb, _ = _build_vip_categories_markup()
     _edit_or_replace_menu(
@@ -2306,19 +2327,11 @@ def quick_download_cb(call):
         user_files_end_msg_id[(chat_id, uid)] = m.message_id
         return
 
-    safe_answer_cb(call, f"🔒 {DEFAULT_VIP_NAME} access nahi hai! Screenshot bhejein.", alert=True)
+    safe_answer_cb(call, "🔒 Access required — choice chunein.", alert=True)
     user_pending_folder[uid] = "ONLINE_VIP_PLAN"
     set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
-    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-    kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="dl_i_have_paid"))
-    kb.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-    m = bot.send_message(
-        chat_id,
-        f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} DOWNLOAD ACCESS NAHI HAI</b>\n"
-        "<b>Payment screenshot bhejein (I Have Paid dabayein ya direct photo bhejein). Admin approve karte hi categories yahin aayengi.</b>",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
+    text, kb = build_access_choice_message(uid, "ONLINE_VIP_PLAN")
+    m = bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
     user_files_end_msg_id[(chat_id, uid)] = m.message_id
 
 
@@ -2328,15 +2341,11 @@ def dl_i_have_paid_cb(call):
     uid = call.from_user.id
     chat_id = call.message.chat.id
     if _has_real_pending_request(uid):
-        bot.send_message(chat_id, "<b>⏳ AAPKA SCREENSHOT PEHLE SE REVIEW ME HAI. DUBARA NA BHEJEIN.</b>", parse_mode="HTML")
+        bot.send_message(chat_id, "<b>⏳ Request pehle se pending hai.</b>", parse_mode="HTML")
         return
     user_pending_folder[uid] = "ONLINE_VIP_PLAN"
     set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
-    bot.send_message(
-        chat_id,
-        f"<b>📸 {html.escape(DEFAULT_VIP_NAME)} ke liye abhi payment ka screenshot bhejein.</b>",
-        parse_mode="HTML",
-    )
+    bot.send_message(chat_id, "<b>📸 Payment ka screenshot bhejein.</b>", parse_mode="HTML")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("vip_dl_next_"))
@@ -2522,24 +2531,19 @@ def paid_plan_cb(call):
     pid = call.data.replace("paid_plan_", "", 1)
     uid = call.from_user.id
     if _has_real_pending_request(uid):
-        bot.send_message(call.message.chat.id, "<b>⏳ AAPKA SCREENSHOT PEHLE SE REVIEW ME HAI. DUBARA NA BHEJEIN.</b>", parse_mode="HTML")
+        bot.send_message(call.message.chat.id, "<b>⏳ Request pehle se pending hai.</b>", parse_mode="HTML")
         return
     user_pending_folder[uid] = pid
     set_config(f"pending_type_{uid}", pid)
-    pname = get_plan_display_name(pid)
-    price, _, _ = get_effective_plan_price(uid, pid)
-    bot.send_message(
-        call.message.chat.id,
-        f"<b>📸 {html.escape(pname)} (₹{html.escape(str(price))}) KA PAYMENT SCREENSHOT BHEJEIN.</b>",
-        parse_mode="HTML",
-    )
+    bot.send_message(call.message.chat.id, "<b>📸 Payment ka screenshot bhejein.</b>", parse_mode="HTML")
 
 
 # ================= FOLDER PASSES (ISOLATED • DIRECT QR • SAVE/FORWARD) =================
 def _send_folder_pass_batch(chat_id, uid, folder, offset=0):
     folder = _resolve_folder_name(folder)
     if not has_any_folder_access(uid, folder):
-        bot.send_message(chat_id, "<b>🔒 Folder locked hai. Pehle pass lein.</b>", parse_mode="HTML")
+        text, kb = build_access_choice_message(uid, make_folder_pass_id(folder), folder=folder)
+        bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
         return
     vids = get_cached_folder_videos(folder)
     total = len(vids)
@@ -2693,19 +2697,14 @@ def fp_paid_cb(call):
         return
     pid = make_folder_pass_id(folder)
     if _has_real_pending_request(uid):
-        bot.send_message(call.message.chat.id, "<b>⏳ AAPKA SCREENSHOT PEHLE SE REVIEW ME HAI. DUBARA NA BHEJEIN.</b>", parse_mode="HTML")
+        bot.send_message(call.message.chat.id, "<b>⏳ Request pehle se pending hai.</b>", parse_mode="HTML")
         return
     user_pending_folder[uid] = pid
     set_config(f"pending_type_{uid}", pid)
     kb = telebot.types.InlineKeyboardMarkup()
     kb.add(telebot.types.InlineKeyboardButton("🏠 Main Menu", callback_data="go_home"))
     _delete_ids_quietly(call.message.chat.id, [call.message.message_id])
-    bot.send_message(
-        call.message.chat.id,
-        f"<b>📸 PAYMENT SCREENSHOT BHEJEIN</b>\n\n👉 Folder <code>{html.escape(folder)}</code> ke payment ka Screenshot abhi chat me bhej dein.",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
+    bot.send_message(call.message.chat.id, "<b>📸 Payment ka screenshot bhejein.</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("fp_next_"))
@@ -3525,23 +3524,19 @@ def handle_media(msg):
             return
 
     if msg.content_type == "photo":
-        if _has_real_pending_request(uid):
-            bot.send_message(msg.chat.id, "<b>⏳ AAPKA PURANA SCREENSHOT PEHLE SE REVIEW ME HAI. DUBARA NA BHEJEIN.</b>", parse_mode="HTML")
-            return
         pid = user_pending_folder.get(uid) or get_config(f"pending_type_{uid}") or "ONLINE_VIP_PLAN"
+        if _has_real_pending_request(uid):
+            text, kb = build_screenshot_received_message(uid, pid, already_pending=True)
+            bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
+            return
         file_id = msg.photo[-1].file_id
         add_pending(uid, file_id)
         set_config(f"pending_type_{uid}", pid)
         set_config(f"pending_active_{uid}", "1")
         user_dl_awaiting_ss.discard((msg.chat.id, uid))
         notify_admin_payment_request(uid, pid, file_id)
-        pname = get_plan_display_name(pid)
-        price, _, _ = get_effective_plan_price(uid, pid)
-        bot.send_message(
-            msg.chat.id,
-            f"<b>⏳ SCREENSHOT RECEIVED!</b>\n<b>File/Plan:</b> {html.escape(pname)} • <b>₹{html.escape(str(price))}</b>",
-            parse_mode="HTML",
-        )
+        text, kb = build_screenshot_received_message(uid, pid, already_pending=False)
+        bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
 
 
 @bot.message_handler(func=lambda m: is_admin(m.from_user.id) and isinstance(admin_states.get(m.from_user.id), dict))
@@ -3684,15 +3679,8 @@ def reply_download_btn(msg):
         return
     user_pending_folder[uid] = "ONLINE_VIP_PLAN"
     set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
-    kb_empty = telebot.types.InlineKeyboardMarkup(row_width=1)
-    kb_empty.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data="dl_i_have_paid"))
-    kb_empty.add(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-    bot.send_message(
-        msg.chat.id,
-        f"<b>🔒 {html.escape(DEFAULT_VIP_NAME)} DOWNLOAD ACCESS NAHI HAI. Screenshot bhejein.</b>",
-        reply_markup=kb_empty,
-        parse_mode="HTML",
-    )
+    text, kb = build_access_choice_message(uid, "ONLINE_VIP_PLAN")
+    bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
 
 
 @bot.message_handler(func=lambda m: m.text == "🏠 Menu")
@@ -3708,7 +3696,8 @@ def reply_open_folder(msg):
     track_user(uid, msg.from_user)
     folder = _resolve_folder_name(msg.text.replace("📂 ", "", 1).strip())
     if not has_any_folder_access(uid, folder):
-        bot.send_message(msg.chat.id, "<b>🔒 FOLDER LOCKED — FOLDER PASS LEIN.</b>", parse_mode="HTML")
+        text, kb = build_access_choice_message(uid, make_folder_pass_id(folder), folder=folder)
+        bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
         return
     _send_folder_pass_batch(msg.chat.id, uid, folder, offset=0)
 
