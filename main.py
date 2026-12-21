@@ -22,19 +22,33 @@ channel_folder = "DEFAULT"
 
 BUNDLE_ID = "ALL_ACCESS_BUNDLE"
 DEFAULT_DEMO_SECONDS = 300
+DEFAULT_PLANS_HEADER = "<b>📦 ALL PLANS & BUNDLES</b>\n<b>Apne hisab se plan ya bundle chunein.</b>"
+DEFAULT_VIP_NAME = "VIP Membership"
 
 
 # ================= PLANS & EXPIRY HELPERS =================
+def get_plans_menu_header():
+    custom = (get_config("plans_header_text") or "").strip()
+    if custom:
+        return f"<b>{html.escape(custom)}</b>"
+    return DEFAULT_PLANS_HEADER
+
+
 def default_plans():
     base_price = str(get_config("price") or "29")
     base_upi = str(get_config("upi_id") or "")
+    vip_name = (get_config("vip_plan_name") or DEFAULT_VIP_NAME).strip() or DEFAULT_VIP_NAME
+    vip_days_raw = str(get_config("vip_days") or "0").strip()
+    vip_days = int(vip_days_raw) if vip_days_raw.isdigit() else 0
+
     return {
         "ONLINE_VIP_PLAN": {
-            "name": "Main VIP",
+            "name": vip_name,
             "price": base_price,
-            "days": 30,
+            "days": vip_days,  # 0 = LIFETIME
             "folders": [],
             "videos": [],
+            "display_video_count": None,
             "demos": [],
             "upi_id": base_upi,
             "renew_price": "",
@@ -48,10 +62,11 @@ def default_plans():
         BUNDLE_ID: {
             "name": "All Plan Bundle",
             "price": "199",
-            "days": 30,
+            "days": 0,
             "included_plans": ["ONLINE_VIP_PLAN"],
             "folders": [],
             "videos": [],
+            "display_video_count": None,
             "demos": [],
             "upi_id": base_upi,
             "renew_price": "",
@@ -77,9 +92,10 @@ def load_plans():
                     merged = plans.get(pid, {
                         "name": pid,
                         "price": "49",
-                        "days": 30,
+                        "days": 0,
                         "folders": [],
                         "videos": [],
+                        "display_video_count": None,
                         "demos": [],
                         "upi_id": "",
                         "renew_price": "",
@@ -110,14 +126,34 @@ def get_own_plan_demos(plan_id, plans=None):
         plans = load_plans()
     plan = (plans or {}).get(plan_id) or {}
     out = []
+
     if isinstance(plan.get("demos"), list):
         for d in plan["demos"]:
             if isinstance(d, dict) and (d.get("file_id") or (d.get("text") or "").strip()):
                 out.append(d)
+
     if not out and isinstance(plan.get("demo"), dict):
         d = plan["demo"]
         if d.get("file_id") or (d.get("text") or "").strip():
             out.append(d)
+
+    # Purane legacy demo keys se fallback
+    if not out:
+        legacy_pairs = [
+            (f"demo_file_id_{plan_id}", f"demo_type_{plan_id}", f"demo_text_{plan_id}"),
+            ("vip_demo_file_id", "vip_demo_type", "vip_demo_text") if plan_id == "ONLINE_VIP_PLAN" else (None, None, None),
+            ("demo_file_id", "demo_type", "demo_text"),
+        ]
+        for fk, tk, xk in legacy_pairs:
+            if not fk:
+                continue
+            fid = get_config(fk)
+            mtype = get_config(tk) or "video"
+            txt = get_config(xk) or ""
+            if fid or txt.strip():
+                out.append({"file_id": fid, "type": mtype, "text": txt})
+                break
+
     return out
 
 
@@ -221,6 +257,22 @@ def expand_plan_targets(plan_id, plans=None, seen=None):
 
     dedup_videos = list(dict.fromkeys(target_videos))
     return {"plans": target_plans, "folders": target_folders, "videos": dedup_videos}
+
+
+def get_plan_video_count(pid, plan=None, plans=None, expanded=None):
+    if plans is None:
+        plans = load_plans()
+    if plan is None:
+        plan = (plans or {}).get(pid) or {}
+    custom_cnt = plan.get("display_video_count")
+    if custom_cnt is not None and str(custom_cnt).strip() != "":
+        try:
+            return max(0, int(custom_cnt))
+        except Exception:
+            pass
+    if expanded is None:
+        expanded = expand_plan_targets(pid, plans)
+    return len(expanded.get("videos") or [])
 
 
 def get_active_grants(uid, now=None):
@@ -500,7 +552,7 @@ def get_user_category(uid, folders=None):
     if has_vip and (unlocked_folders or has_custom):
         return "both", "BOTH (VIP + PASS)"
     if has_vip:
-        return "vip", "MAIN VIP"
+        return "vip", "VIP MEMBERSHIP"
     if unlocked_folders or has_custom:
         return "folder", "FOLDER/PLAN PASS"
     return "none", "NO PLAN"
@@ -547,7 +599,6 @@ def go_home_cb(call):
     chat_id = msg.chat.id
     message_id = msg.message_id
 
-    # Photo message (QR / banner / demo) par sirf buttons restore karo
     if getattr(msg, "content_type", None) == "photo":
         try:
             bot.edit_message_reply_markup(chat_id, message_id, reply_markup=inline)
@@ -555,7 +606,6 @@ def go_home_cb(call):
         except Exception:
             pass
 
-    # Text message par sirf buttons + short label restore karo (start_text dobara nahi)
     try:
         bot.edit_message_text(
             "<b>SELECT OPTION BELOW:</b>",
@@ -675,22 +725,159 @@ def plans_menu_cb(call):
         expanded = expand_plan_targets(pid, plans)
         meta = []
         if p.get("show_videos_count", True):
-            meta.append(f"{len(expanded['videos'])} VID")
+            vid_count = get_plan_video_count(pid, p, plans, expanded)
+            meta.append(f"{vid_count} VID")
         if p.get("show_folders_count", True):
             meta.append(f"{len(expanded['folders'])} FLD")
         meta_str = f" [{' • '.join(meta)}]" if meta else ""
 
         icon = "💎" if (pid == BUNDLE_ID or p.get("is_bundle")) else ("👑" if pid == "ONLINE_VIP_PLAN" else "📦")
-        kb.add(telebot.types.InlineKeyboardButton(f"{icon} {pname} ({validity}) • ₹{price}{meta_str}{offer_tag}{active_tag}", callback_data=f"view_plan_{pid}"))
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"{icon} {pname} ({validity}) • ₹{price}{meta_str}{offer_tag}{active_tag}",
+                callback_data=f"view_plan_{pid}",
+            )
+        )
 
     kb.add(telebot.types.InlineKeyboardButton("📂 FOLDER PASSES", callback_data="folder_pass_menu"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
 
-    text = "<b>📦 ALL PLANS & BUNDLES</b>\n<b>SABSE MEHNGA / ALL-ACCESS PLAN SABSE UPAR HAI.</b>" if sorted_plans else "<b>📦 ABHI KOI PLAN SET NAHI HUA HAI.</b>"
+    text = get_plans_menu_header() if sorted_plans else "<b>📦 ABHI KOI PLAN SET NAHI HUA HAI.</b>"
     try:
         bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb, parse_mode="HTML")
     except Exception:
         bot.send_message(call.message.chat.id, text, reply_markup=kb, parse_mode="HTML")
+
+
+def _build_qr_payload(uid, pid, plan):
+    price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
+    upi_id = (plan.get("upi_id") or get_config("upi_id") or "example@upi").strip()
+    days = int(plan.get("days") or 0)
+    validity = "LIFETIME" if days <= 0 else f"{days} DAYS"
+
+    upi_url = f"upi://pay?pa={upi_id}&pn=Premium&am={price}&cu=INR"
+    qr_api = (
+        f"https://api.qrserver.com/v1/create-qr-code/"
+        f"?size=250x250&margin=10&bgcolor=ffffff&color=000000&data={urllib.parse.quote(upi_url)}"
+    )
+
+    caption = (
+        f"<b>💳 {(plan.get('name') or pid).upper()}</b>\n"
+        f"<b>⏳ VALIDITY: {validity}</b>\n"
+        f"<b>💰 AMOUNT: ₹{html.escape(str(price))}</b>"
+        + (f" <s>₹{html.escape(str(plan.get('price')))}</s> <b>(OFFER: {rem_h}H)</b>" if is_offer else "")
+        + f"\n<b>📌 UPI:</b> <code>{html.escape(upi_id)}</code>\n"
+        "<b>PAYMENT KE BAAD SCREENSHOT BHEJEIN.</b>"
+    )
+    return price, qr_api, caption
+
+
+def send_plan_demo_batch_with_qr(chat_id, uid, pid, start_idx=0, old_message_id=None):
+    plans = load_plans()
+    plan = plans.get(pid)
+    if not plan:
+        return
+
+    user_pending_folder[uid] = pid
+    demos = get_own_plan_demos(pid, plans)
+    sec = get_demo_delete_seconds(pid)
+    batch_size = 2
+
+    if old_message_id:
+        try:
+            bot.delete_message(chat_id, old_message_id)
+        except Exception:
+            pass
+
+    media_group = []
+    fallback_items = []
+    batch_demos = []
+
+    if demos:
+        total = len(demos)
+        start_idx = start_idx % total
+        for offset in range(batch_size):
+            d = demos[(start_idx + offset) % total]
+            batch_demos.append(d)
+            cap = f"<b>{html.escape(d.get('text') or f'DEMO {((start_idx + offset) % total) + 1}/{total}')}</b>\n<b>Auto-delete: {sec}s</b>"
+            if d.get("type") == "video" and d.get("file_id"):
+                media_group.append(telebot.types.InputMediaVideo(d["file_id"], caption=cap, parse_mode="HTML"))
+            elif d.get("type") == "photo" and d.get("file_id"):
+                media_group.append(telebot.types.InputMediaPhoto(d["file_id"], caption=cap, parse_mode="HTML"))
+            else:
+                fallback_items.append(cap)
+
+    sent_demo_ids = []
+    if media_group:
+        try:
+            msgs = bot.send_media_group(chat_id, media_group)
+            sent_demo_ids = [m.message_id for m in msgs]
+        except Exception:
+            for d in batch_demos:
+                try:
+                    if d.get("type") == "video" and d.get("file_id"):
+                        m = bot.send_video(chat_id, d["file_id"], parse_mode="HTML", protect_content=True)
+                        sent_demo_ids.append(m.message_id)
+                    elif d.get("type") == "photo" and d.get("file_id"):
+                        m = bot.send_photo(chat_id, d["file_id"], parse_mode="HTML")
+                        sent_demo_ids.append(m.message_id)
+                except Exception:
+                    pass
+    elif fallback_items:
+        for txt in fallback_items:
+            m = bot.send_message(chat_id, txt, parse_mode="HTML")
+            sent_demo_ids.append(m.message_id)
+
+    if sent_demo_ids:
+        set_expiry(uid, sent_demo_ids, chat_id, time.time() + sec)
+
+    _, qr_api, caption = _build_qr_payload(uid, pid, plan)
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    if len(demos) > 1:
+        next_idx = (start_idx + batch_size) % len(demos)
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"⏭️ NEXT DEMO ({next_idx + 1}/{len(demos)})",
+                callback_data=f"vip_next_{pid}_{next_idx}",
+            )
+        )
+    kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
+    kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
+
+    try:
+        bot.send_photo(chat_id, qr_api, caption=caption, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        bot.send_message(chat_id, caption, reply_markup=kb, parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "view_plan_ONLINE_VIP_PLAN")
+def view_vip_direct_cb(call):
+    safe_answer_cb(call)
+    send_plan_demo_batch_with_qr(
+        chat_id=call.message.chat.id,
+        uid=call.from_user.id,
+        pid="ONLINE_VIP_PLAN",
+        start_idx=0,
+        old_message_id=call.message.message_id,
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("vip_next_"))
+def vip_next_demo_cb(call):
+    safe_answer_cb(call)
+    rest = call.data.replace("vip_next_", "", 1)
+    if "_" in rest:
+        pid, idx_s = rest.rsplit("_", 1)
+        idx = int(idx_s) if idx_s.isdigit() else 0
+    else:
+        pid, idx = rest, 0
+    send_plan_demo_batch_with_qr(
+        chat_id=call.message.chat.id,
+        uid=call.from_user.id,
+        pid=pid,
+        start_idx=idx,
+        old_message_id=call.message.message_id,
+    )
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("view_plan_"))
@@ -708,6 +895,7 @@ def view_plan_cb(call):
     days = int(plan.get("days") or 0)
     validity = "LIFETIME" if days <= 0 else f"{days} DAYS"
     expanded = expand_plan_targets(pid, plans)
+    vid_count = get_plan_video_count(pid, plan, plans, expanded)
 
     lines = [
         f"<b>📦 {html.escape((plan.get('name') or pid).upper())}</b>",
@@ -715,7 +903,7 @@ def view_plan_cb(call):
         f"<b>⏳ VALIDITY: {validity}</b>",
     ]
     if plan.get("show_videos_count", True):
-        lines.append(f"<b>🎬 VIDEOS: {len(expanded['videos'])}</b>")
+        lines.append(f"<b>🎬 VIDEOS: {vid_count}</b>")
     if plan.get("show_folders_count", True):
         lines.append(f"<b>📂 FOLDERS: {len(expanded['folders'])}</b>")
     if pid == BUNDLE_ID or plan.get("is_bundle"):
@@ -787,17 +975,9 @@ def buy_plan_cb(call):
     if not plan:
         return
     uid = call.from_user.id
-    price, is_offer, rem_h = get_effective_plan_price(uid, pid, plan)
-    upi_id = (plan.get("upi_id") or get_config("upi_id") or "example@upi").strip()
     user_pending_folder[uid] = pid
-    upi_url = f"upi://pay?pa={upi_id}&pn=Premium&am={price}&cu=INR"
-    qr_api = f"https://api.qrserver.com/v1/create-qr-code/?size=250x250&margin=10&bgcolor=ffffff&color=000000&data={urllib.parse.quote(upi_url)}"
+    _, qr_api, caption = _build_qr_payload(uid, pid, plan)
 
-    caption = (
-        f"<b>💳 {(plan.get('name') or pid).upper()}</b>\n"
-        f"<b>💰 AMOUNT: ₹{html.escape(price)}</b>" + (f" <b>(OFFER: {rem_h}H)</b>" if is_offer else "") + "\n"
-        f"<b>📌 UPI:</b> <code>{html.escape(upi_id)}</code>"
-    )
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     kb.add(telebot.types.InlineKeyboardButton("💳 I HAVE PAID", callback_data=f"paid_plan_{pid}"))
     if has_own_plan_demo(pid, plans):
@@ -836,13 +1016,31 @@ def folder_pass_menu(call):
         safe_answer_cb(call, "No folders", alert=True)
         return
     safe_answer_cb(call)
+
+    uid = call.from_user.id
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     for f in folders:
         price = get_config(f"folder_price_{f}") or "49"
-        tag = " ✅" if has_any_folder_access(call.from_user.id, f) else f" 🔒 ₹{price}"
-        kb.add(telebot.types.InlineKeyboardButton(f"📂 {f.upper()}{tag}", callback_data=f"quick_open_{f}"))
+        vid_count = len(get_videos(f) or [])
+        status = "✅" if has_any_folder_access(uid, f) else f"🔒 ₹{price}"
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"📂 {f.upper()} ({vid_count} VID) • {status}",
+                callback_data=f"quick_open_{f}",
+            )
+        )
+
+    kb.add(telebot.types.InlineKeyboardButton("📦 ALL PLANS & BUNDLES", callback_data="plans_menu"))
     kb.row(telebot.types.InlineKeyboardButton("🏠 BACK TO MENU", callback_data="go_home"))
-    bot.send_message(call.message.chat.id, "<b>📁 FOLDER PASSES</b>", reply_markup=kb, parse_mode="HTML")
+
+    text = "<b>📁 FOLDER PASSES</b>\n<b>Apna folder chunein:</b>"
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        try:
+            bot.edit_message_caption(text, call.message.chat.id, call.message.message_id, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            bot.send_message(call.message.chat.id, text, reply_markup=kb, parse_mode="HTML")
 
 
 # ================= CHANNEL AUTO SAVE =================
@@ -869,6 +1067,9 @@ def admin_panel(msg):
         "• <code>/revoke USER_ID [PLAN_ID|ALL]</code>\n\n"
         "<b>📦 PLANS, BUNDLES & EXPIRY</b>\n"
         "• <code>/addplan ID|Name|Price|Days|UPI</code>\n"
+        "• <code>/setplanname PLAN_ID NEW_NAME</code>\n"
+        "• <code>/setplanstext HEADER_TEXT</code>\n"
+        "• <code>/setvideocount PLAN_ID NUMBER|AUTO</code>\n"
         "• <code>/setexpiry PLAN_ID DAYS</code>\n"
         "• <code>/setrenew PLAN_ID RENEW_PRICE WINDOW_DAYS</code>\n"
         "• <code>/toggleplanmeta PLAN_ID videos|folders</code>\n\n"
@@ -902,6 +1103,54 @@ def setstart_cmd(msg):
     if is_admin(msg.from_user.id):
         set_config("start_text", msg.text.replace("/setstart", "", 1).strip())
         bot.reply_to(msg, "<b>✅ START TEXT UPDATED</b>", parse_mode="HTML")
+
+
+@bot.message_handler(commands=["setplanstext"])
+def setplanstext_cmd(msg):
+    if is_admin(msg.from_user.id):
+        txt = msg.text.replace("/setplanstext", "", 1).strip()
+        set_config("plans_header_text", txt)
+        bot.reply_to(msg, "<b>✅ PLANS MENU TEXT UPDATED</b>", parse_mode="HTML")
+
+
+@bot.message_handler(commands=["setplanname"])
+def setplanname_cmd(msg):
+    if not is_admin(msg.from_user.id):
+        return
+    parts = msg.text.strip().split(maxsplit=2)
+    if len(parts) < 3:
+        bot.reply_to(msg, "<b>USAGE:</b> <code>/setplanname PLAN_ID NEW_NAME</code>", parse_mode="HTML")
+        return
+    pid, new_name = parts[1].strip(), parts[2].strip()
+    plans = load_plans()
+    p = plans.setdefault(pid, {"videos": [], "demos": [], "folders": [], "days": 0, "configured": True, "enabled": True})
+    p["name"] = new_name
+    save_plans(plans)
+    if pid == "ONLINE_VIP_PLAN":
+        set_config("vip_plan_name", new_name)
+    bot.reply_to(msg, f"<b>✅ {html.escape(pid)} NAME: {html.escape(new_name)}</b>", parse_mode="HTML")
+
+
+@bot.message_handler(commands=["setvideocount"])
+def setvideocount_cmd(msg):
+    if not is_admin(msg.from_user.id):
+        return
+    parts = msg.text.strip().split()
+    if len(parts) < 3:
+        bot.reply_to(msg, "<b>USAGE:</b> <code>/setvideocount PLAN_ID NUMBER|AUTO</code>", parse_mode="HTML")
+        return
+    pid, raw_cnt = parts[1].strip(), parts[2].strip().lower()
+    plans = load_plans()
+    p = plans.setdefault(pid, {"videos": [], "demos": [], "folders": [], "days": 0, "configured": True, "enabled": True})
+    if raw_cnt == "auto":
+        p["display_video_count"] = None
+    elif raw_cnt.isdigit():
+        p["display_video_count"] = int(raw_cnt)
+    else:
+        bot.reply_to(msg, "<b>NUMBER YA AUTO LIKHEIN.</b>", parse_mode="HTML")
+        return
+    save_plans(plans)
+    bot.reply_to(msg, f"<b>✅ {html.escape(pid)} VIDEO COUNT: {html.escape(raw_cnt.upper())}</b>", parse_mode="HTML")
 
 
 @bot.message_handler(commands=["setprice"])
