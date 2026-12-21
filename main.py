@@ -792,10 +792,7 @@ def _is_grant_record_valid(info, now):
         return False
     granted_at = float(info.get("granted_at") or 0)
     expires_at = float(info.get("expires_at") or 0)
-    expired_at = float(info.get("expired_at") or 0)
     if granted_at <= 0 and expires_at <= 0:
-        return False
-    if expired_at > 0 and expired_at <= now:
         return False
     if expires_at > 0 and expires_at <= now:
         return False
@@ -887,16 +884,16 @@ def has_vip_download_access(uid, now=None):
     if now is None:
         now = time.time()
     uid = int(uid)
-    grants = load_user_grants(uid)
+    active = get_active_grants(uid, now)
     for pid in ("ONLINE_VIP_PLAN", PREMIUM_PLAN_ID, "PREMIUM_PLAN"):
-        if pid in grants:
-            return _is_grant_record_valid(grants.get(pid), now)
-    if str(get_config(f"vip_viewer_{uid}") or "") == "1":
-        return True
+        if pid in active:
+            return True
     try:
-        return bool(is_premium(uid))
+        if is_premium(uid):
+            return True
     except Exception:
-        return False
+        pass
+    return str(get_config(f"vip_viewer_{uid}") or "") == "1"
 
 
 def is_plan_active(uid, plan_id, now=None):
@@ -912,7 +909,7 @@ def is_plan_active(uid, plan_id, now=None):
     return plan_id in active
 
 
-# STRICT LOCK: Non-admin users ONLY unlock folders via active grants in user_grants_<uid>
+# STRICT LOCK: Non-admin users ONLY unlock folders via active folder passes
 def has_any_folder_access(uid, folder, now=None):
     if is_admin(uid):
         return True
@@ -923,13 +920,13 @@ def has_any_folder_access(uid, folder, now=None):
     active = get_active_grants(uid, now)
 
     pass_keys = {
-        _normalize_key(make_folder_pass_id(resolved)),
-        _normalize_key(make_folder_pass_id(folder)),
-        _normalize_key(f"{FOLDER_PASS_PREFIX}{_normalize_key(resolved)}"),
-        _normalize_key(_folder_fwd_grant_key(resolved)),
-        _normalize_key(_folder_fwd_grant_key(folder)),
+        make_folder_pass_id(resolved),
+        make_folder_pass_id(folder),
+        f"{FOLDER_PASS_PREFIX}{_normalize_key(resolved)}",
+        _folder_fwd_grant_key(resolved),
+        _folder_fwd_grant_key(folder),
     }
-    return any(_normalize_key(k) in pass_keys for k in active)
+    return any(k in active for k in pass_keys)
 
 
 def get_user_accessible_folders(uid, now=None):
@@ -986,15 +983,7 @@ def grant_folder_pass_full_access(uid, folder):
     set_config(f"folder_time_{uid}_{resolved}", str(now))
     set_config(_folder_fwd_key(uid, resolved), "1")
     grants = load_user_grants(uid, force_reload=True)
-    rec = {
-        "granted_at": now,
-        "expires_at": 0,
-        "expired_at": 0,
-        "revoked": False,
-        "active": True,
-        "days": 0,
-        "folder": fname,
-    }
+    rec = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0, "folder": fname}
     grants[make_folder_pass_id(resolved)] = dict(rec)
     grants[_folder_fwd_grant_key(resolved)] = dict(rec)
     save_user_grants(uid, grants)
@@ -1018,14 +1007,7 @@ def grant_plan_access(uid, plan_id):
     expires_at = 0 if days <= 0 else now + (days * 86400)
 
     grants = load_user_grants(uid, force_reload=True)
-    grants[plan_id] = {
-        "granted_at": now,
-        "expires_at": expires_at,
-        "expired_at": 0,
-        "revoked": False,
-        "active": True,
-        "days": days,
-    }
+    grants[plan_id] = {"granted_at": now, "expires_at": expires_at, "expired_at": 0, "days": days}
     if plan_id == "ONLINE_VIP_PLAN":
         add_premium(uid)
         set_config(f"vip_time_{uid}", str(now))
@@ -1069,61 +1051,41 @@ def revoke_plan_access(uid, plan_id="ALL"):
     grants = load_user_grants(uid, force_reload=True)
     now = time.time()
 
-    def _mark_revoked(rec):
-        if not isinstance(rec, dict):
-            rec = {}
-        rec["revoked"] = True
-        rec["active"] = False
-        rec["expires_at"] = now
-        rec["expired_at"] = now
-        return rec
-
     if plan_id == "ALL":
         for pid in list(grants.keys()):
-            grants[pid] = _mark_revoked(grants.get(pid))
+            grants[pid]["expires_at"] = now
+            grants[pid]["expired_at"] = now
         save_user_grants(uid, grants)
         remove_premium(uid)
         set_config(f"vip_time_{uid}", "None")
         set_config(f"vip_viewer_{uid}", "0")
         for f in get_cached_folders():
-            try:
-                revoke_folder_access_db(uid, f)
-            except Exception:
-                pass
+            revoke_folder_access_db(uid, f)
             set_config(f"folder_time_{uid}_{f}", "None")
             set_config(_folder_fwd_key(uid, f), "0")
         _clear_pending_state(uid)
-    elif is_folder_fwd_pass_id(plan_id) or is_folder_pass_id(plan_id):
+        return
+
+    if is_folder_fwd_pass_id(plan_id) or is_folder_pass_id(plan_id):
         resolved = _resolve_folder_name(folder_from_pass_id(plan_id))
-        try:
-            revoke_folder_access_db(uid, resolved)
-        except Exception:
-            pass
+        revoke_folder_access_db(uid, resolved)
         set_config(f"folder_time_{uid}_{resolved}", "None")
         set_config(_folder_fwd_key(uid, resolved), "0")
-        target_norms = {
-            _normalize_key(make_folder_pass_id(resolved)),
-            _normalize_key(_folder_fwd_grant_key(resolved)),
-            _normalize_key(plan_id),
-        }
-        for k in list(grants.keys()):
-            if _normalize_key(k) in target_norms:
-                grants[k] = _mark_revoked(grants.get(k))
+        for k in (make_folder_pass_id(resolved), _folder_fwd_grant_key(resolved), plan_id):
+            if k in grants:
+                grants[k]["expires_at"] = now
+                grants[k]["expired_at"] = now
         save_user_grants(uid, grants)
-    else:
-        for k in list(grants.keys()):
-            if k == plan_id or _normalize_key(k) == _normalize_key(plan_id):
-                grants[k] = _mark_revoked(grants.get(k))
-        if plan_id in {"ONLINE_VIP_PLAN", PREMIUM_PLAN_ID, "PREMIUM_PLAN"}:
-            remove_premium(uid)
-            set_config(f"vip_time_{uid}", "None")
-            set_config(f"vip_viewer_{uid}", "0")
-        save_user_grants(uid, grants)
+        return
 
-    invalidate_user_grants_cache(uid)
-    with _lock:
-        _stats_cache["ts"] = 0.0
-    _compute_user_stats_bg(force_reload=True)
+    if plan_id in grants:
+        grants[plan_id]["expires_at"] = now
+        grants[plan_id]["expired_at"] = now
+    if plan_id == "ONLINE_VIP_PLAN":
+        remove_premium(uid)
+        set_config(f"vip_time_{uid}", "None")
+        set_config(f"vip_viewer_{uid}", "0")
+    save_user_grants(uid, grants)
 
 
 def has_pending_request(uid):
@@ -1145,36 +1107,6 @@ def _build_admin_payment_kb(uid, pid):
         telebot.types.InlineKeyboardButton("🚫 REVOKE", callback_data=f"adm_rev_{uid}_{pid}"),
     )
     return kb
-
-
-def _set_admin_request_status(call, status_line, keep_detail_btn=True, uid=None):
-    msg = call.message
-    if not msg:
-        return
-    base_caption = (msg.caption or "").strip()
-    marker = "\n\n━━━━━━━━━━━━━━\n<b>STATUS:</b>"
-    if marker in base_caption:
-        base_caption = base_caption.split(marker, 1)[0].strip()
-    new_caption = f"{base_caption}{marker} {status_line}"
-
-    kb = None
-    if keep_detail_btn and uid is not None:
-        kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-        kb.add(telebot.types.InlineKeyboardButton("🔍 USER DETAIL", callback_data=f"adm_ud_{int(uid)}"))
-
-    try:
-        bot.edit_message_caption(
-            caption=new_caption,
-            chat_id=msg.chat.id,
-            message_id=msg.message_id,
-            reply_markup=kb,
-            parse_mode="HTML",
-        )
-    except Exception:
-        try:
-            bot.edit_message_reply_markup(chat_id=msg.chat.id, message_id=msg.message_id, reply_markup=kb)
-        except Exception:
-            pass
 
 
 def notify_admin_payment_request(uid, pid, file_id):
@@ -1287,9 +1219,6 @@ def sync_existing_folder_passes_for_user(uid):
     grants = load_user_grants(uid, force_reload=True)
     changed = False
     for f in get_cached_folders():
-        pid = make_folder_pass_id(f)
-        if pid in grants:
-            continue
         ft = str(get_config(f"folder_time_{uid}_{f}") or "").strip().lower()
         try:
             has_ft = float(ft) > 0
@@ -1299,22 +1228,16 @@ def sync_existing_folder_passes_for_user(uid):
             in_db = bool(has_folder_access_db(uid, f))
         except Exception:
             in_db = False
-        if has_ft or in_db:
-            grants[pid] = {
-                "granted_at": now,
-                "expires_at": 0,
-                "expired_at": 0,
-                "revoked": False,
-                "active": True,
-                "days": 0,
-            }
+        pid = make_folder_pass_id(f)
+        if (has_ft or in_db) and pid not in grants:
+            grants[pid] = {"granted_at": now, "expires_at": 0, "expired_at": 0, "days": 0}
             changed = True
     if changed:
         save_user_grants(uid, grants)
 
 
 def run_safe_folder_pass_cleanup_once():
-    marker = "safe_folder_pass_cleanup_v4_done"
+    marker = "safe_folder_pass_cleanup_v3_done"
     if str(get_config(marker) or "") == "1":
         return
     now = time.time()
@@ -1339,8 +1262,6 @@ def run_safe_folder_pass_cleanup_once():
             except Exception:
                 has_valid_ft = False
             if granted_at <= 0 and expires_at <= 0 and not has_valid_ft:
-                info["revoked"] = True
-                info["active"] = False
                 info["expires_at"] = now
                 info["expired_at"] = now
                 grants[k] = info
@@ -1355,7 +1276,7 @@ def run_safe_folder_pass_cleanup_once():
             save_user_grants(uid, grants)
             cleaned += 1
     set_config(marker, "1")
-    print(f"Safe folder pass cleanup v4 done: {cleaned} users synced/cleaned.")
+    print(f"Safe folder pass cleanup v3 done: {cleaned} users synced/cleaned.")
 
 
 def auto_fix_old_users_timestamp():
@@ -1401,8 +1322,6 @@ def expiry_worker():
             for uid in get_cached_users()[:300]:
                 grants = load_user_grants(uid)
                 for pid, info in (grants or {}).items():
-                    if not _is_grant_record_valid(info, now):
-                        continue
                     exp = float((info or {}).get("expires_at") or 0)
                     if exp <= 0:
                         continue
@@ -1414,6 +1333,14 @@ def expiry_worker():
                             set_config(f"renew_warn_{uid}_{pid}", str(now))
                         except Exception:
                             pass
+                    elif rem <= 0 and float((info or {}).get("expired_at") or 0) == 0:
+                        last_exp_msg = float(get_config(f"renew_exp_{uid}_{pid}") or 0)
+                        if (now - last_exp_msg) > 86400:
+                            try:
+                                _send_auto_renew_offer(uid, pid, "PLAN EXPIRED — RENEW NOW")
+                                set_config(f"renew_exp_{uid}_{pid}", str(now))
+                            except Exception:
+                                pass
         except Exception as e:
             print("Expiry worker error:", e)
         time.sleep(120)
@@ -1602,6 +1529,12 @@ def _build_user_detail_card(uid):
 
 # ================= STATS & PLAN USERS ENGINE =================
 def _grant_is_active(info, now):
+    if info is None:
+        return False
+    if isinstance(info, bool):
+        return info
+    if isinstance(info, (int, float)):
+        return float(info) == 0 or float(info) > now
     if isinstance(info, dict):
         return _is_grant_record_valid(info, now)
     return False
@@ -1624,9 +1557,13 @@ def _collect_user_access_signals(uid, now, folders):
         elif _normalize_key(k).startswith("folder_pass_"):
             fp_folders.add(_resolve_folder_name(k.split("_", 2)[-1]))
 
+    for f in folders:
+        resolved = _resolve_folder_name(f)
+        if has_any_folder_access(uid, resolved, now):
+            fp_folders.add(resolved)
+
     expiring_soon = False
-    for k in active_keys:
-        info = (grants or {}).get(k)
+    for k, info in (grants or {}).items():
         if isinstance(info, dict):
             exp = float(info.get("expires_at") or 0)
             if 0 < (exp - now) <= EXPIRY_WARN_SECONDS:
@@ -3364,13 +3301,7 @@ def adm_approve_cb(call):
         safe_answer_cb(call, "Invalid user ID", alert=True)
         return
     uid = int(uid_s)
-    exp = _approve_user_plan(uid, pid)
-    _set_admin_request_status(
-        call,
-        f"✅ <b>APPROVED</b> (<code>{html.escape(pid)}</code> • {html.escape(format_expiry_text(exp))})",
-        keep_detail_btn=True,
-        uid=uid,
-    )
+    _approve_user_plan(uid, pid)
     safe_answer_cb(call, f"Approved {uid}")
 
 
@@ -3379,19 +3310,12 @@ def adm_reject_cb(call):
     if not is_admin(call.from_user.id):
         return
     payload = call.data.replace("adm_rej_", "", 1)
-    uid_s, pid = payload.split("_", 1) if "_" in payload else (payload, "")
+    uid_s, _ = payload.split("_", 1) if "_" in payload else (payload, "")
     if not uid_s.isdigit():
         safe_answer_cb(call, "Invalid user ID", alert=True)
         return
-    uid = int(uid_s)
-    _reject_user_request(uid)
-    _set_admin_request_status(
-        call,
-        f"❌ <b>REJECTED</b> (<code>{html.escape(pid or 'REQUEST')}</code>)",
-        keep_detail_btn=True,
-        uid=uid,
-    )
-    safe_answer_cb(call, f"Rejected {uid}")
+    _reject_user_request(int(uid_s))
+    safe_answer_cb(call, f"Rejected {uid_s}")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_rev_"))
@@ -3404,26 +3328,11 @@ def adm_revoke_cb(call):
         return
     uid = int(uid_s)
     revoke_plan_access(uid, pid)
+    invalidate_user_grants_cache(uid)
+    _invalidate_stats_and_recompute(force_reload=True)
     safe_answer_cb(call, f"Revoked {pid} for {uid}", alert=True)
-
-    if getattr(call.message, "photo", None):
-        _set_admin_request_status(
-            call,
-            f"🚫 <b>REVOKED</b> (<code>{html.escape(pid)}</code>)",
-            keep_detail_btn=True,
-            uid=uid,
-        )
-        return
-
     text, kb = _build_user_detail_card(uid)
-    _edit_or_replace_menu(
-        call.message.chat.id,
-        call.message.message_id,
-        text,
-        kb,
-        getattr(call.message, "content_type", None),
-        msg=call.message,
-    )
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
 
 
 @bot.callback_query_handler(func=lambda c: c.data in {"adm_plan_stats_btn", "adm_stats_rf"})
