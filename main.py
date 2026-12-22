@@ -72,6 +72,7 @@ _stats_cache = {"ts": 0.0, "data": None}
 _stats_bucket_keys = {}
 _plan_user_keys = {}
 _folder_keys = {}
+_vault_ui_keys = {}
 _stats_computing = False
 
 active_broadcasts = {}
@@ -142,6 +143,14 @@ def _resolve_key(registry, key):
         return k
     with _lock:
         return registry.get(k, k)
+
+
+def _vkey(val):
+    return _short_key(_vault_ui_keys, val)
+
+
+def _vresolve(key):
+    return _resolve_key(_vault_ui_keys, key)
 
 
 def invalidate_plans_cache():
@@ -548,7 +557,11 @@ def collect_all_db_videos():
 def collect_vip_download_videos():
     plans = load_plans()
     vip = plans.get("ONLINE_VIP_PLAN") or {}
-    vids = list(vip.get("videos") or [])
+    vids = []
+    for raw_v in (vip.get("videos") or []):
+        fid = raw_v.get("file_id") if isinstance(raw_v, dict) else raw_v
+        if fid and fid not in vids:
+            vids.append(fid)
     try:
         vault = vs.load_vault()
         v_map = vault.get("videos") or {}
@@ -562,9 +575,15 @@ def collect_vip_download_videos():
                     vids.append(item["file_id"])
     except Exception:
         pass
-    for fid in collect_all_db_videos():
-        if fid not in vids:
-            vids.append(fid)
+    for fname in (vip.get("folders") or []):
+        for v in get_cached_folder_videos(fname):
+            fid = v.get("file_id") if isinstance(v, dict) else v
+            if fid and fid not in vids:
+                vids.append(fid)
+    if not vids:
+        for fid in collect_all_db_videos():
+            if fid not in vids:
+                vids.append(fid)
     return vids
 
 
@@ -714,14 +733,6 @@ def seed_existing_videos_and_folders_into_plans():
         except Exception as e:
             print("migrate_legacy_to_vault error:", e)
         vip = plans.setdefault("ONLINE_VIP_PLAN", {})
-        db_vids = collect_all_db_videos()
-        existing_vids = list(vip.get("videos") or [])
-        for fid in db_vids:
-            if fid not in existing_vids:
-                existing_vids.append(fid)
-                changed = True
-        if existing_vids != (vip.get("videos") or []):
-            vip["videos"] = existing_vids
         if vip.get("name") != DEFAULT_VIP_NAME:
             vip["name"] = DEFAULT_VIP_NAME
             changed = True
@@ -1268,9 +1279,7 @@ def _edit_or_replace_menu(chat_id, message_id, text, reply_markup, content_type=
         bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
 
 
-# ================= USER MESSAGE BUILDERS (CONTEXT-SPECIFIC) =================
 def build_screenshot_received_message(uid, pid, already_pending=False):
-    """Used ONLY when the user sends a payment screenshot photo."""
     pname = get_plan_display_name(pid)
     price, _, _ = get_effective_plan_price(uid, pid)
 
@@ -1302,7 +1311,6 @@ def build_screenshot_received_message(uid, pid, already_pending=False):
 
 
 def build_access_choice_message(uid, pid="ONLINE_VIP_PLAN", folder=None):
-    """Choice-based locked prompt: folder pass vs plans/bundles vs screenshot."""
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
 
     if folder:
@@ -1943,7 +1951,6 @@ def _build_stats_user_page(bucket, page=0, force_reload=False):
     return "\n".join(lines), kb
 
 
-# ================= SEPARATE FLOW: PLAN USERS =================
 def _build_plan_users_home(force_reload=False):
     snap = _get_stats_or_start_bg(force_reload=force_reload)
     plans = load_plans()
@@ -2052,7 +2059,7 @@ def _build_plan_users_page(pid, page=0, force_reload=False):
     return "\n".join(lines), kb
 
 
-# ================= ADMIN PANEL & STOP PROMPTS =================
+# ================= ADMIN PANEL & VAULT MANAGER =================
 def _safe_admin_counts():
     users_cnt = folders_cnt = plans_cnt = 0
     try:
@@ -2077,6 +2084,7 @@ def _build_admin_panel_kb():
         telebot.types.InlineKeyboardButton("📦 PLAN USERS", callback_data="adm_pu_home"),
         telebot.types.InlineKeyboardButton("🔍 FIND USER", callback_data="adm_fu_home"),
         telebot.types.InlineKeyboardButton("📢 BROADCAST", callback_data="adm_bc_home"),
+        telebot.types.InlineKeyboardButton("🗄 VAULT MANAGER", callback_data="adm_vault_home"),
         telebot.types.InlineKeyboardButton("📂 FOLDERS & VIDEOS", callback_data="adm_folders_menu"),
         telebot.types.InlineKeyboardButton("🛠 PLANS MANAGER", callback_data="adm_plans_menu"),
         telebot.types.InlineKeyboardButton("📩 REQUESTS", callback_data="adm_panel_requests"),
@@ -2112,6 +2120,305 @@ def send_admin_prompt(chat_id, admin_id, text, back_callback="adm_panel_home", b
     if isinstance(state, dict):
         state["prompt_msg_id"] = msg.message_id
     return msg
+
+
+def _vault_snapshot_safe(force_reload=True):
+    try:
+        vault = vs.load_vault(force_reload=force_reload) or {}
+    except Exception as e:
+        print("vault load err:", e)
+        vault = {}
+    folders = vault.get("folders") if isinstance(vault.get("folders"), dict) else {}
+    videos = vault.get("videos") if isinstance(vault.get("videos"), dict) else {}
+    return vault, folders, videos
+
+
+def _save_vault_compat(vault):
+    if hasattr(vs, "_save_vault_unlocked"):
+        vs._save_vault_unlocked(vault)
+    else:
+        set_config("vault_store_json", json.dumps(vault))
+    invalidate_folder_videos_cache()
+
+
+def _build_vault_home_panel(force_reload=True):
+    _, folders, videos = _vault_snapshot_safe(force_reload=force_reload)
+    raw_cfg = str(get_config("vault_store_json") or "")
+    db_status = f"OK ({len(raw_cfg)} chars)" if raw_cfg else "EMPTY"
+    lines = [
+        "<b>🗄 VAULT MANAGER</b>",
+        f"• DB Key (<code>vault_store_json</code>): <b>{html.escape(db_status)}</b>",
+        f"• Vault Folders: <b>{len(folders)}</b> | Total Videos: <b>{len(videos)}</b>",
+        "",
+        "<b>Folders (tap to inspect / add / delete / assign):</b>",
+    ]
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    sorted_f = sorted(
+        folders.items(),
+        key=lambda kv: str((kv[1] or {}).get("name") or "").lower(),
+    )
+    if not sorted_f:
+        lines.append("<i>Vault me abhi koi folder nahi hai.</i>")
+    for fid, fdata in sorted_f[:25]:
+        fname = str((fdata or {}).get("name") or fid)
+        vcnt = sum(
+            1 for v in videos.values()
+            if isinstance(v, dict) and v.get("folder_id") == fid
+        )
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"📂 {fname} ({vcnt} vids)",
+                callback_data=f"adm_vault_open_{_vkey(fid)}",
+            )
+        )
+    kb.row(
+        telebot.types.InlineKeyboardButton("➕ ADD FOLDER", callback_data="adm_vault_add_folder"),
+        telebot.types.InlineKeyboardButton("🔄 MIGRATE/SYNC", callback_data="adm_vault_migrate"),
+    )
+    kb.add(telebot.types.InlineKeyboardButton("🛠 BACK TO PANEL", callback_data="adm_panel_home"))
+    return "\n".join(lines), kb
+
+
+def _build_vault_folder_panel(fid, page=0, force_reload=True):
+    vault, folders, videos = _vault_snapshot_safe(force_reload=force_reload)
+    fdata = folders.get(fid)
+    if not isinstance(fdata, dict):
+        return _build_vault_home_panel(force_reload=True)
+    fname = str(fdata.get("name") or fid)
+    v_items = [
+        (vid, v) for vid, v in videos.items()
+        if isinstance(v, dict) and v.get("folder_id") == fid
+    ]
+    v_items.sort(key=lambda kv: float((kv[1] or {}).get("created_at") or 0))
+
+    plans = load_plans()
+    assigned_plans = [
+        pid for pid, p in plans.items()
+        if isinstance(p, dict) and any(str(x).lower() == fname.lower() for x in (p.get("folders") or []))
+    ]
+
+    page_size = 6
+    total_pages = max(1, (len(v_items) + page_size - 1) // page_size)
+    page = max(0, min(int(page), total_pages - 1))
+    chunk = v_items[page * page_size : (page + 1) * page_size]
+
+    lines = [
+        f"<b>📂 VAULT FOLDER: {html.escape(fname)}</b>",
+        f"• ID: <code>{html.escape(fid)}</code> | Videos: <b>{len(v_items)}</b>",
+        f"• Assigned Plans: <b>{', '.join(html.escape(p) for p in assigned_plans) or 'NONE'}</b>",
+        f"• Page <b>{page + 1}/{total_pages}</b>",
+    ]
+    for i, (vid, v) in enumerate(chunk, start=page * page_size + 1):
+        short_fid = str(v.get("file_id") or "")[:18]
+        lines.append(f"{i}. <code>{html.escape(vid)}</code> • <code>{html.escape(short_fid)}…</code>")
+
+    kb = telebot.types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        telebot.types.InlineKeyboardButton("📥 ADD VIDEO", callback_data=f"adm_vault_addvid_{_vkey(fid)}"),
+        telebot.types.InlineKeyboardButton("🔗 ASSIGN PLAN", callback_data=f"adm_vault_assign_{_vkey(fid)}"),
+    )
+    for i, (vid, _) in enumerate(chunk, start=page * page_size + 1):
+        kb.add(
+            telebot.types.InlineKeyboardButton(f"👁️ #{i}", callback_data=f"adm_vault_prev_{_vkey(vid)}"),
+            telebot.types.InlineKeyboardButton(f"🗑 DEL #{i}", callback_data=f"adm_vault_delvid_{_vkey(fid)}_{_vkey(vid)}"),
+        )
+    nav = []
+    if page > 0:
+        nav.append(telebot.types.InlineKeyboardButton("◀️ PREV", callback_data=f"adm_vault_page_{_vkey(fid)}_{page - 1}"))
+    nav.append(telebot.types.InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="noop"))
+    if page + 1 < total_pages:
+        nav.append(telebot.types.InlineKeyboardButton("NEXT ▶️", callback_data=f"adm_vault_page_{_vkey(fid)}_{page + 1}"))
+    kb.row(*nav)
+    kb.row(
+        telebot.types.InlineKeyboardButton("🗑 DELETE FOLDER", callback_data=f"adm_vault_delf_{_vkey(fid)}"),
+        telebot.types.InlineKeyboardButton("🗄 ALL FOLDERS", callback_data="adm_vault_home"),
+    )
+    return "\n".join(lines), kb
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_vault_home")
+def adm_vault_home_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    clear_admin_state(call.from_user.id)
+    safe_answer_cb(call)
+    text, kb = _build_vault_home_panel(force_reload=True)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_vault_add_folder")
+def adm_vault_add_folder_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    admin_states[call.from_user.id] = {"mode": "adm_vault_create_folder"}
+    safe_answer_cb(call)
+    send_admin_prompt(call.message.chat.id, call.from_user.id, "<b>➕ Vault me naye folder ka naam bhejein:</b>", "adm_vault_home", "🗄 VAULT")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "adm_vault_migrate")
+def adm_vault_migrate_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    plans = load_plans(force_reload=True)
+    migrated = 0
+    try:
+        _, migrated = vs.migrate_legacy_to_vault(plans)
+    except Exception as e:
+        print("manual migrate err:", e)
+    invalidate_folder_videos_cache()
+    safe_answer_cb(call, f"Migrated: {migrated}", alert=True)
+    text, kb = _build_vault_home_panel(force_reload=True)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_vault_open_"))
+def adm_vault_open_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    fid = _vresolve(call.data.replace("adm_vault_open_", "", 1))
+    safe_answer_cb(call)
+    text, kb = _build_vault_folder_panel(fid, page=0, force_reload=True)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_vault_page_"))
+def adm_vault_page_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    rest = call.data.replace("adm_vault_page_", "", 1)
+    fkey, page_s = rest.rsplit("_", 1)
+    fid = _vresolve(fkey)
+    page = int(page_s) if page_s.isdigit() else 0
+    safe_answer_cb(call)
+    text, kb = _build_vault_folder_panel(fid, page=page, force_reload=False)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_vault_addvid_"))
+def adm_vault_addvid_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    fid = _vresolve(call.data.replace("adm_vault_addvid_", "", 1))
+    vault, folders, _ = _vault_snapshot_safe(force_reload=False)
+    fname = str((folders.get(fid) or {}).get("name") or fid)
+    admin_states[call.from_user.id] = {"mode": "adm_vault_add_video", "vault_folder_id": fid, "folder": fname}
+    safe_answer_cb(call)
+    send_admin_prompt(call.message.chat.id, call.from_user.id, f"<b>📥 {html.escape(fname)} me dalne ke liye video bhejein:</b>", f"adm_vault_open_{_vkey(fid)}", "📂 BACK")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_vault_prev_"))
+def adm_vault_prev_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    vid = _vresolve(call.data.replace("adm_vault_prev_", "", 1))
+    _, _, videos = _vault_snapshot_safe(force_reload=False)
+    v = videos.get(vid) or {}
+    file_id = v.get("file_id")
+    if not file_id:
+        safe_answer_cb(call, "Video not found", alert=True)
+        return
+    safe_answer_cb(call)
+    try:
+        bot.send_video(call.message.chat.id, file_id, caption=f"<b>Vault Video:</b> <code>{html.escape(vid)}</code>", parse_mode="HTML")
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"<b>Preview error:</b> <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_vault_delvid_"))
+def adm_vault_delvid_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    rest = call.data.replace("adm_vault_delvid_", "", 1)
+    fkey, vkey = rest.rsplit("_", 1)
+    fid = _vresolve(fkey)
+    vid = _vresolve(vkey)
+    vault, folders, videos = _vault_snapshot_safe(force_reload=True)
+    if vid in videos:
+        videos.pop(vid, None)
+        _save_vault_compat(vault)
+        safe_answer_cb(call, "Video deleted from Vault", alert=True)
+    else:
+        safe_answer_cb(call, "Already deleted", alert=True)
+    text, kb = _build_vault_folder_panel(fid, page=0, force_reload=True)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_vault_delf_"))
+def adm_vault_delf_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    fid = _vresolve(call.data.replace("adm_vault_delf_", "", 1))
+    vault, folders, _ = _vault_snapshot_safe(force_reload=True)
+    fname = str((folders.get(fid) or {}).get("name") or fid)
+    try:
+        vs.delete_vault_folder_permanent(fid)
+    except Exception:
+        pass
+    cur = [f for f in _load_custom_folders() if f.lower() != fname.lower()]
+    _save_custom_folders(cur)
+    invalidate_folder_videos_cache()
+    safe_answer_cb(call, f"Deleted {fname}", alert=True)
+    text, kb = _build_vault_home_panel(force_reload=True)
+    _edit_or_replace_menu(call.message.chat.id, call.message.message_id, text, kb, getattr(call.message, "content_type", None), msg=call.message)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_vault_assign_"))
+def adm_vault_assign_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    fid = _vresolve(call.data.replace("adm_vault_assign_", "", 1))
+    _, folders, _ = _vault_snapshot_safe(force_reload=False)
+    fname = str((folders.get(fid) or {}).get("name") or fid)
+    plans = load_plans()
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    for pid, pdata in plans.items():
+        linked = any(str(x).lower() == fname.lower() for x in ((pdata or {}).get("folders") or []))
+        mark = "✅" if linked else "➕"
+        pname = get_plan_display_name(pid, plans)
+        kb.add(
+            telebot.types.InlineKeyboardButton(
+                f"{mark} {pname} ({pid})",
+                callback_data=f"adm_vault_togplan_{_vkey(fid)}_{_vkey(pid)}",
+            )
+        )
+    kb.add(telebot.types.InlineKeyboardButton("📂 BACK TO FOLDER", callback_data=f"adm_vault_open_{_vkey(fid)}"))
+    safe_answer_cb(call)
+    _edit_or_replace_menu(
+        call.message.chat.id,
+        call.message.message_id,
+        f"<b>🔗 ASSIGN FOLDER: {html.escape(fname)}</b>\n<i>Kisi bhi plan par tap karke folder add/remove karein:</i>",
+        kb,
+        getattr(call.message, "content_type", None),
+        msg=call.message,
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_vault_togplan_"))
+def adm_vault_togplan_cb(call):
+    if not is_admin(call.from_user.id):
+        return
+    rest = call.data.replace("adm_vault_togplan_", "", 1)
+    fkey, pkey = rest.rsplit("_", 1)
+    fid = _vresolve(fkey)
+    pid = _vresolve(pkey)
+    _, folders, _ = _vault_snapshot_safe(force_reload=False)
+    fname = str((folders.get(fid) or {}).get("name") or fid)
+    plans = load_plans(force_reload=True)
+    p = plans.setdefault(pid, {"folders": [], "videos": [], "demos": [], "deleted_demos": []})
+    flds = list(p.get("folders") or [])
+    existing = [x for x in flds if str(x).lower() == fname.lower()]
+    if existing:
+        flds = [x for x in flds if str(x).lower() != fname.lower()]
+        status = "Removed"
+    else:
+        flds.append(fname)
+        status = "Assigned"
+    p["folders"] = flds
+    save_plans(plans)
+    invalidate_folder_videos_cache()
+    safe_answer_cb(call, f"{status} {fname} → {pid}", alert=False)
+    call.data = f"adm_vault_assign_{_vkey(fid)}"
+    adm_vault_assign_cb(call)
 
 
 def _build_plan_demos_manager(pid):
@@ -2274,8 +2581,7 @@ def _build_vip_categories_markup():
 
 def _send_vip_category_batch(chat_id, uid, cat_idx=0, offset=0):
     if not has_vip_download_access(uid):
-        text, kb = build_access_choice_message(uid, "ONLINE_VIP_PLAN")
-        bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
+        send_plan_card_with_qr(chat_id, uid, "ONLINE_VIP_PLAN", start_idx=0, demo_opened=True)
         return
 
     cats = _get_vip_download_categories()
@@ -2341,8 +2647,7 @@ def vip_cat_menu_cb(call):
     safe_answer_cb(call)
     uid = call.from_user.id
     if not has_vip_download_access(uid):
-        text, kb = build_access_choice_message(uid, "ONLINE_VIP_PLAN")
-        bot.send_message(call.message.chat.id, text, reply_markup=kb, parse_mode="HTML")
+        send_plan_card_with_qr(call.message.chat.id, uid, "ONLINE_VIP_PLAN", call.message.message_id, call.message, start_idx=0, demo_opened=True)
         return
     kb, _ = _build_vip_categories_markup()
     _edit_or_replace_menu(
@@ -2378,10 +2683,10 @@ def quick_download_cb(call):
     _clear_user_demo_and_qr(chat_id, uid)
     _clear_user_files_end_bar(chat_id, uid)
     _clear_user_start_messages(chat_id, uid, keep_msg_id=msg.message_id)
-    _delete_ids_quietly(chat_id, [msg.message_id])
 
     if has_vip_download_access(uid):
         safe_answer_cb(call)
+        _delete_ids_quietly(chat_id, [msg.message_id])
         kb, _ = _build_vip_categories_markup()
         m = bot.send_message(
             chat_id,
@@ -2392,12 +2697,16 @@ def quick_download_cb(call):
         user_files_end_msg_id[(chat_id, uid)] = m.message_id
         return
 
-    safe_answer_cb(call, "🔒 Access required — choice chunein.", alert=True)
-    user_pending_folder[uid] = "ONLINE_VIP_PLAN"
-    set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
-    text, kb = build_access_choice_message(uid, "ONLINE_VIP_PLAN")
-    m = bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
-    user_files_end_msg_id[(chat_id, uid)] = m.message_id
+    safe_answer_cb(call)
+    send_plan_card_with_qr(
+        chat_id,
+        uid,
+        "ONLINE_VIP_PLAN",
+        old_message_id=msg.message_id,
+        old_msg=msg,
+        start_idx=0,
+        demo_opened=True,
+    )
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "dl_i_have_paid")
@@ -2603,7 +2912,7 @@ def paid_plan_cb(call):
     bot.send_message(call.message.chat.id, "<b>📸 Payment ka screenshot bhejein.</b>", parse_mode="HTML")
 
 
-# ================= FOLDER PASSES (ISOLATED • DIRECT QR • SAVE/FORWARD) =================
+# ================= FOLDER PASSES =================
 def _send_folder_pass_batch(chat_id, uid, folder, offset=0):
     folder = _resolve_folder_name(folder)
     if not has_any_folder_access(uid, folder):
@@ -3519,14 +3828,6 @@ def noop_cb(call):
 def auto_save_channel(msg):
     add_video_to_folder_safe(channel_folder, msg.video.file_id)
     invalidate_folder_videos_cache(channel_folder)
-    plans = load_plans()
-    vip = plans.setdefault("ONLINE_VIP_PLAN", {})
-    vids = list(vip.get("videos") or [])
-    if msg.video.file_id not in vids:
-        vids.append(msg.video.file_id)
-        vip["videos"] = vids
-        vip["name"] = DEFAULT_VIP_NAME
-        save_plans(plans)
 
 
 @bot.message_handler(commands=["admin"])
@@ -3559,6 +3860,15 @@ def handle_media(msg):
             fid = msg.video.file_id if mtype == "video" else msg.photo[-1].file_id
             payload = {"kind": mtype, "file_id": fid, "text": (msg.caption or "").strip()}
             threading.Thread(target=_run_slow_broadcast, args=(uid, msg.chat.id, target, payload), daemon=True).start()
+            return
+        if mode == "adm_vault_add_video" and msg.content_type == "video":
+            vfid = state.get("vault_folder_id")
+            fname = state.get("folder") or "DEFAULT"
+            if vfid:
+                vs.add_vault_video(vfid, msg.video.file_id)
+            add_video_to_folder_safe(fname, msg.video.file_id)
+            clear_admin_state(uid)
+            bot.reply_to(msg, f"<b>✅ Video added to Vault folder {html.escape(fname)}</b>", parse_mode="HTML")
             return
         if mode == "adm_folder_add_video" and msg.content_type == "video":
             fname = state.get("folder") or "DEFAULT"
@@ -3625,6 +3935,11 @@ def admin_state_text_handler(msg):
         clear_admin_state(admin_id)
         payload = {"kind": "text", "text": raw}
         threading.Thread(target=_run_slow_broadcast, args=(admin_id, msg.chat.id, target, payload), daemon=True).start()
+    elif mode == "adm_vault_create_folder":
+        create_folder_safe(raw)
+        clear_admin_state(admin_id)
+        text, kb = _build_vault_home_panel(force_reload=True)
+        bot.send_message(msg.chat.id, f"<b>✅ Vault folder created: {html.escape(raw)}</b>\n\n{text}", reply_markup=kb, parse_mode="HTML")
     elif mode == "adm_create_folder":
         create_folder_safe(raw)
         clear_admin_state(admin_id)
@@ -3742,10 +4057,7 @@ def reply_download_btn(msg):
             parse_mode="HTML",
         )
         return
-    user_pending_folder[uid] = "ONLINE_VIP_PLAN"
-    set_config(f"pending_type_{uid}", "ONLINE_VIP_PLAN")
-    text, kb = build_access_choice_message(uid, "ONLINE_VIP_PLAN")
-    bot.send_message(msg.chat.id, text, reply_markup=kb, parse_mode="HTML")
+    send_plan_card_with_qr(msg.chat.id, uid, "ONLINE_VIP_PLAN", start_idx=0, demo_opened=True)
 
 
 @bot.message_handler(func=lambda m: m.text == "🏠 Menu")
