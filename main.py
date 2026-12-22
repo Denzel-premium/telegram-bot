@@ -10,6 +10,7 @@ from telebot import apihelper
 
 from config import ADMIN_ID, TOKEN
 from db import *
+import vault_store as vs
 
 apihelper.CONNECT_TIMEOUT = 10
 apihelper.READ_TIMEOUT = 25
@@ -158,6 +159,10 @@ def invalidate_folder_videos_cache(folder=None):
             _folder_vids_cache.clear()
         _folders_cache["ts"] = 0.0
         _stats_cache["ts"] = 0.0
+    try:
+        vs.invalidate_vault_cache()
+    except Exception:
+        pass
 
 
 def invalidate_user_grants_cache(uid):
@@ -198,11 +203,18 @@ def get_cached_folders(force_reload=False):
             and (now - _folders_cache["ts"]) < _FOLDERS_CACHE_TTL
         ):
             return list(_folders_cache["data"])
+    data = []
     try:
-        data = list(get_folders() or [])
+        vault = vs.load_vault(force_reload=force_reload)
+        data = [f["name"] for f in (vault.get("folders") or {}).values() if f.get("name")]
     except Exception as e:
-        print("get_folders error:", e)
-        data = list(_folders_cache["data"] or [])
+        print("vault get_folders error:", e)
+    if not data:
+        try:
+            data = list(get_folders() or [])
+        except Exception as e:
+            print("get_folders error:", e)
+            data = list(_folders_cache["data"] or [])
     for f in _load_custom_folders():
         if f not in data:
             data.append(f)
@@ -284,6 +296,10 @@ def create_folder_safe(fname):
             globals()["add_folder"](clean)
     except Exception:
         pass
+    try:
+        vs.create_vault_folder(clean)
+    except Exception as e:
+        print("vault create_folder error:", e)
     cur = _load_custom_folders()
     if clean not in cur:
         cur.append(clean)
@@ -299,6 +315,13 @@ def delete_folder_safe(fname):
             globals()["delete_folder"](clean)
     except Exception:
         pass
+    try:
+        vault = vs.load_vault(True)
+        fid = vs.find_vault_folder_by_name(vault, clean)
+        if fid:
+            vs.delete_vault_folder_permanent(fid)
+    except Exception as e:
+        print("vault delete_folder error:", e)
     cur = [f for f in _load_custom_folders() if f.lower() != clean.lower()]
     _save_custom_folders(cur)
     invalidate_folder_videos_cache(clean)
@@ -311,6 +334,13 @@ def add_video_to_folder_safe(folder, file_id):
         add_video(clean, file_id)
     except Exception:
         pass
+    try:
+        vault = vs.load_vault(True)
+        fid = vs.find_vault_folder_by_name(vault, clean) or vs.create_vault_folder(clean)
+        if fid:
+            vs.add_vault_video(fid, file_id)
+    except Exception as e:
+        print("vault add_video error:", e)
     raw = get_config(f"folder_videos_{clean}")
     vids = []
     if raw:
@@ -334,9 +364,17 @@ def get_cached_folder_videos(folder, force_reload=False):
             return list(cached[1])
     vids = []
     try:
-        vids = list(get_videos(folder) or [])
+        vault = vs.load_vault(force_reload=force_reload)
+        fid = vs.find_vault_folder_by_name(vault, folder)
+        if fid:
+            vids = [v["file_id"] for v in vs.list_vault_folder_videos(vault, fid) if v.get("file_id")]
     except Exception:
         vids = []
+    if not vids:
+        try:
+            vids = list(get_videos(folder) or [])
+        except Exception:
+            vids = []
     raw_extra = get_config(f"folder_videos_{folder}")
     if raw_extra:
         try:
@@ -491,6 +529,14 @@ def get_plans_menu_header():
 
 def collect_all_db_videos():
     vids = []
+    try:
+        vault = vs.load_vault()
+        for v in (vault.get("videos") or {}).values():
+            fid = v.get("file_id") if isinstance(v, dict) else v
+            if fid and fid not in vids:
+                vids.append(fid)
+    except Exception:
+        pass
     for f in get_cached_folders():
         for v in get_cached_folder_videos(f):
             fid = v.get("file_id") if isinstance(v, dict) else v
@@ -501,7 +547,21 @@ def collect_all_db_videos():
 
 def collect_vip_download_videos():
     plans = load_plans()
-    vids = list((plans.get("ONLINE_VIP_PLAN") or {}).get("videos") or [])
+    vip = plans.get("ONLINE_VIP_PLAN") or {}
+    vids = list(vip.get("videos") or [])
+    try:
+        vault = vs.load_vault()
+        v_map = vault.get("videos") or {}
+        for vid in (vip.get("vault_video_ids") or []):
+            item = v_map.get(vid)
+            if item and item.get("file_id") and item["file_id"] not in vids:
+                vids.append(item["file_id"])
+        for fid in (vip.get("vault_folder_ids") or []):
+            for item in vs.list_vault_folder_videos(vault, fid):
+                if item.get("file_id") and item["file_id"] not in vids:
+                    vids.append(item["file_id"])
+    except Exception:
+        pass
     for fid in collect_all_db_videos():
         if fid not in vids:
             vids.append(fid)
@@ -648,6 +708,11 @@ def seed_existing_videos_and_folders_into_plans():
     try:
         plans = load_plans(force_reload=True)
         changed = False
+        try:
+            _, migrated = vs.migrate_legacy_to_vault(plans)
+            changed = changed or bool(migrated)
+        except Exception as e:
+            print("migrate_legacy_to_vault error:", e)
         vip = plans.setdefault("ONLINE_VIP_PLAN", {})
         db_vids = collect_all_db_videos()
         existing_vids = list(vip.get("videos") or [])
@@ -3452,7 +3517,7 @@ def noop_cb(call):
 # ================= CHANNEL & MEDIA =================
 @bot.channel_post_handler(content_types=["video"])
 def auto_save_channel(msg):
-    add_video(channel_folder, msg.video.file_id)
+    add_video_to_folder_safe(channel_folder, msg.video.file_id)
     invalidate_folder_videos_cache(channel_folder)
     plans = load_plans()
     vip = plans.setdefault("ONLINE_VIP_PLAN", {})
