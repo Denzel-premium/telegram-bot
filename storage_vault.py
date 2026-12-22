@@ -1,4 +1,316 @@
-import html
+import htmlimport json
+import threading
+import time
+
+from db import get_config, get_folders, get_videos, set_config
+
+_VAULT_LOCK = threading.RLock()
+_VAULT_CACHE = {"ts": 0.0, "data": None}
+_VAULT_TTL = 10.0
+
+
+def _default_vault():
+    return {
+        "folders": {},          # fid -> {"id": fid, "name": str, "created_at": float}
+        "videos": {},           # vid -> {"id": vid, "folder_id": fid, "file_id": str, "caption": str, "added_at": float}
+        "passes_folders": [],   # ordered list of vault folder_ids shown in Folder Passes
+        "download_folders": [], # ordered list of vault folder_ids shown in Download / Main VIP
+        "migrated": False,
+    }
+
+
+def _gen_id(prefix, existing_keys):
+    idx = len(existing_keys) + 1
+    while True:
+        cand = f"{prefix}_{idx}_{int(time.time()) % 10000}"
+        if cand not in existing_keys:
+            return cand
+        idx += 1
+
+
+def load_vault(force_reload=False):
+    now = time.time()
+    with _VAULT_LOCK:
+        if not force_reload and _VAULT_CACHE["data"] is not None and (now - _VAULT_CACHE["ts"]) < _VAULT_TTL:
+            return json.loads(json.dumps(_VAULT_CACHE["data"]))
+        raw = get_config("media_vault_v1")
+        data = _default_vault()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    data["folders"] = parsed.get("folders") if isinstance(parsed.get("folders"), dict) else {}
+                    data["videos"] = parsed.get("videos") if isinstance(parsed.get("videos"), dict) else {}
+                    data["passes_folders"] = list(parsed.get("passes_folders") or [])
+                    data["download_folders"] = list(parsed.get("download_folders") or [])
+                    data["migrated"] = bool(parsed.get("migrated", False))
+            except Exception:
+                pass
+        _VAULT_CACHE["data"] = data
+        _VAULT_CACHE["ts"] = now
+        return json.loads(json.dumps(data))
+
+
+def save_vault(data):
+    with _VAULT_LOCK:
+        set_config("media_vault_v1", json.dumps(data))
+        _VAULT_CACHE["data"] = json.loads(json.dumps(data))
+        _VAULT_CACHE["ts"] = time.time()
+
+
+def invalidate_vault_cache():
+    with _VAULT_LOCK:
+        _VAULT_CACHE["ts"] = 0.0
+        _VAULT_CACHE["data"] = None
+
+
+def find_vault_folder_by_name(vault, name):
+    target = (name or "").strip().lower()
+    if not target:
+        return None
+    for fid, f in (vault.get("folders") or {}).items():
+        if (f.get("name") or "").strip().lower() == target:
+            return fid
+    return None
+
+
+def create_vault_folder(name):
+    clean = (name or "").strip()
+    if not clean:
+        return None
+    with _VAULT_LOCK:
+        vault = load_vault(force_reload=True)
+        existing_id = find_vault_folder_by_name(vault, clean)
+        if existing_id:
+            return existing_id
+        fid = _gen_id("vf", set(vault["folders"].keys()))
+        vault["folders"][fid] = {"id": fid, "name": clean, "created_at": time.time()}
+        if fid not in vault["passes_folders"]:
+            vault["passes_folders"].append(fid)
+        if fid not in vault["download_folders"]:
+            vault["download_folders"].append(fid)
+        save_vault(vault)
+        return fid
+
+
+def rename_vault_folder(folder_id, new_name):
+    clean = (new_name or "").strip()
+    if not clean:
+        return False
+    with _VAULT_LOCK:
+        vault = load_vault(force_reload=True)
+        if folder_id not in vault["folders"]:
+            return False
+        vault["folders"][folder_id]["name"] = clean
+        save_vault(vault)
+        return True
+
+
+def add_vault_video(folder_id, file_id, caption=""):
+    if not folder_id or not file_id:
+        return None
+    with _VAULT_LOCK:
+        vault = load_vault(force_reload=True)
+        if folder_id not in vault["folders"]:
+            return None
+        for vid, v in vault["videos"].items():
+            if v.get("folder_id") == folder_id and v.get("file_id") == file_id:
+                return vid
+        vid = _gen_id("vv", set(vault["videos"].keys()))
+        vault["videos"][vid] = {
+            "id": vid,
+            "folder_id": folder_id,
+            "file_id": file_id,
+            "caption": (caption or "").strip(),
+            "added_at": time.time(),
+        }
+        save_vault(vault)
+        return vid
+
+
+def list_vault_folder_videos(vault, folder_id):
+    vids = [v for v in (vault.get("videos") or {}).values() if v.get("folder_id") == folder_id]
+    vids.sort(key=lambda x: float(x.get("added_at") or 0))
+    return vids
+
+
+def delete_vault_video_permanent(video_id):
+    with _VAULT_LOCK:
+        vault = load_vault(force_reload=True)
+        removed = vault["videos"].pop(video_id, None)
+        if not removed:
+            return None
+        save_vault(vault)
+        return removed
+
+
+def delete_vault_folder_permanent(folder_id):
+    with _VAULT_LOCK:
+        vault = load_vault(force_reload=True)
+        removed_folder = vault["folders"].pop(folder_id, None)
+        if not removed_folder:
+            return None
+        vault["videos"] = {k: v for k, v in vault["videos"].items() if v.get("folder_id") != folder_id}
+        vault["passes_folders"] = [x for x in vault["passes_folders"] if x != folder_id]
+        vault["download_folders"] = [x for x in vault["download_folders"] if x != folder_id]
+        save_vault(vault)
+        return removed_folder
+
+
+def toggle_folder_in_list(list_key, folder_id):
+    with _VAULT_LOCK:
+        vault = load_vault(force_reload=True)
+        if folder_id not in vault["folders"]:
+            return False
+        arr = list(vault.get(list_key) or [])
+        if folder_id in arr:
+            arr.remove(folder_id)
+            active = False
+        else:
+            arr.append(folder_id)
+            active = True
+        vault[list_key] = arr
+        save_vault(vault)
+        return active
+
+
+def get_folder_usage(vault, plans, folder_id):
+    used_plans = []
+    for pid, pdata in (plans or {}).items():
+        if not isinstance(pdata, dict):
+            continue
+        f_ids = list(pdata.get("vault_folder_ids") or [])
+        v_ids = set(pdata.get("vault_video_ids") or [])
+        folder_vids = {v["id"] for v in (vault.get("videos") or {}).values() if v.get("folder_id") == folder_id}
+        if folder_id in f_ids or (folder_vids and folder_vids.intersection(v_ids)):
+            used_plans.append(pid)
+    in_passes = folder_id in (vault.get("passes_folders") or [])
+    in_download = folder_id in (vault.get("download_folders") or [])
+    return {"plans": used_plans, "in_passes": in_passes, "in_download": in_download}
+
+
+def get_video_usage(plans, video_id):
+    used_plans = []
+    for pid, pdata in (plans or {}).items():
+        if not isinstance(pdata, dict):
+            continue
+        if video_id in (pdata.get("vault_video_ids") or []):
+            used_plans.append(pid)
+    return used_plans
+
+
+def migrate_legacy_to_vault(plans):
+    """Purane folders, folder_videos_*, aur plans[pid]['videos'] ko Vault me copy karta hai."""
+    with _VAULT_LOCK:
+        vault = load_vault(force_reload=True)
+        changed = False
+
+        # 1. DB folders + extra custom folders
+        legacy_folders = []
+        try:
+            legacy_folders.extend(list(get_folders() or []))
+        except Exception:
+            pass
+        raw_custom = get_config("custom_folders_list")
+        if raw_custom:
+            try:
+                parsed = json.loads(raw_custom)
+                if isinstance(parsed, list):
+                    legacy_folders.extend(parsed)
+            except Exception:
+                pass
+
+        for fname in legacy_folders:
+            clean = str(fname or "").strip()
+            if not clean:
+                continue
+            fid = find_vault_folder_by_name(vault, clean)
+            if not fid:
+                fid = _gen_id("vf", set(vault["folders"].keys()))
+                vault["folders"][fid] = {"id": fid, "name": clean, "created_at": time.time()}
+                changed = True
+            if fid not in vault["passes_folders"]:
+                vault["passes_folders"].append(fid)
+                changed = True
+            if fid not in vault["download_folders"]:
+                vault["download_folders"].append(fid)
+                changed = True
+
+            # Folder videos
+            vids = []
+            try:
+                vids.extend(list(get_videos(clean) or []))
+            except Exception:
+                pass
+            raw_extra = get_config(f"folder_videos_{clean}")
+            if raw_extra:
+                try:
+                    ex = json.loads(raw_extra)
+                    if isinstance(ex, list):
+                        vids.extend(ex)
+                except Exception:
+                    pass
+            existing_fids = {v.get("file_id") for v in vault["videos"].values() if v.get("folder_id") == fid}
+            for item in vids:
+                file_id = item.get("file_id") if isinstance(item, dict) else item
+                if file_id and file_id not in existing_fids:
+                    vid = _gen_id("vv", set(vault["videos"].keys()))
+                    vault["videos"][vid] = {
+                        "id": vid,
+                        "folder_id": fid,
+                        "file_id": file_id,
+                        "caption": "",
+                        "added_at": time.time(),
+                    }
+                    existing_fids.add(file_id)
+                    changed = True
+
+        # 2. Plan-level videos & folders ko vault pointers me link karein
+        uncat_fid = find_vault_folder_by_name(vault, "Imported Videos")
+        for pid, pdata in (plans or {}).items():
+            if not isinstance(pdata, dict):
+                continue
+            pdata.setdefault("vault_folder_ids", [])
+            pdata.setdefault("vault_video_ids", [])
+
+            for fname in list(pdata.get("folders") or []):
+                fid = find_vault_folder_by_name(vault, fname)
+                if fid and fid not in pdata["vault_folder_ids"]:
+                    pdata["vault_folder_ids"].append(fid)
+                    changed = True
+
+            for item in list(pdata.get("videos") or []):
+                file_id = item.get("file_id") if isinstance(item, dict) else item
+                if not file_id:
+                    continue
+                matched_vid = None
+                for vid, v in vault["videos"].items():
+                    if v.get("file_id") == file_id:
+                        matched_vid = vid
+                        break
+                if not matched_vid:
+                    if not uncat_fid:
+                        uncat_fid = _gen_id("vf", set(vault["folders"].keys()))
+                        vault["folders"][uncat_fid] = {"id": uncat_fid, "name": "Imported Videos", "created_at": time.time()}
+                    matched_vid = _gen_id("vv", set(vault["videos"].keys()))
+                    vault["videos"][matched_vid] = {
+                        "id": matched_vid,
+                        "folder_id": uncat_fid,
+                        "file_id": file_id,
+                        "caption": "",
+                        "added_at": time.time(),
+                    }
+                if matched_vid not in pdata["vault_video_ids"]:
+                    pdata["vault_video_ids"].append(matched_vid)
+                    changed = True
+
+        if not vault.get("migrated"):
+            vault["migrated"] = True
+            changed = True
+        if changed:
+            save_vault(vault)
+        return vault, changed
+
 import json
 import threading
 import time
